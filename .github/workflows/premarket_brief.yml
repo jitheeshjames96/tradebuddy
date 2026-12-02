@@ -1,0 +1,35 @@
+name: Daily Pre-Market & Overnight Futures Brief
+
+on:
+  schedule:
+    # 07:45 AM IST Mon-Fri (02:15 UTC) -> Pre-Market Brief before 08:00 AM IST
+    - cron: "15 2 * * 1-5"
+    # 15:45 PM IST Mon-Fri (10:15 UTC) -> Post-15:40 Close + GIFT Nifty & US Futures Watch
+    - cron: "15 10 * * 1-5"
+    # 19:30 PM IST Mon-Fri (14:00 UTC) -> US Market Open Global Futures Update
+    - cron: "0 14 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  send-brief:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tradebuddy
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Generate and send Telegram brief
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: python premarket_job.py

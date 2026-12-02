@@ -22,6 +22,7 @@ from analysis.cvd import compute_cvd
 from analysis.market_structure import analyze_market_structure
 from analysis.movers import fetch_index_movers
 from analysis.option_chain import analyze_option_chain
+from analysis.premarket import build_premarket_brief, format_premarket_telegram
 from analysis.risk_manager import compute_risk_plan, estimate_fno_charges
 from analysis.smc_blocks import analyze_smc_blocks
 from analysis.support_resistance import analyze_support_resistance
@@ -344,13 +345,14 @@ else:
 cfg = INDICES[index_key]
 daily_pnl = DB.get_daily_pnl()
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+tab1, tab2, tab3, tab4, tab5, tab7, tab6 = st.tabs(
     [
         "🕯️ Chart & Setup Confluence",
         "⛓️ Option Chain, OI & PCR",
         "🧪 Walk-Forward Backtester",
         "📒 Trade Journal & OI History",
         "🧭 All-Index Scanner",
+        "🌍 Pre-Market & US Futures",
         "📘 Production, Telegram & Cloud Guide",
     ]
 )
@@ -937,6 +939,75 @@ with tab5:
     else:
         st.info("Live NSE F&O OI spurts appear when Live Public mode is active and NSE responds.")
 
+# === TAB 7: Pre-Market & US Futures Watch ===
+with tab7:
+    st.subheader("🌍 Pre-Market & Post-15:40 Overnight Global Analysis (US Futures + GIFT Nifty)")
+    st.caption(
+        "Live US Index Futures (S&P 500 ES=F, Nasdaq NQ=F, Dow YM=F), US VIX, Brent Crude, USD/INR, Asian cues, "
+        "official GIFT Nifty Futures, and NIFTY structural levels. Automated daily at 07:45 AM & 15:45 PM IST via GitHub Actions."
+    )
+
+    pm_c1, pm_c2 = st.columns([1.2, 1.2])
+    with pm_c1:
+        refresh_pm = st.button("🔄 Refresh Global & GIFT Nifty Now", width="stretch")
+    with pm_c2:
+        send_pm_tg = st.button("📨 Send Pre-Market Brief to Telegram Now", type="primary", width="stretch")
+
+    if refresh_pm or "cached_pm_brief" not in st.session_state:
+        with st.spinner("Fetching live GIFT Nifty, US Futures & NIFTY levels..."):
+            st.session_state["cached_pm_brief"] = build_premarket_brief()
+
+    brief = st.session_state["cached_pm_brief"]
+    if send_pm_tg:
+        tg_target = (
+            get_config_value("TELEGRAM_CHANNEL_ID")
+            or st.session_state.get("tg_chat_input", "")
+            or get_config_value("TELEGRAM_CHAT_ID")
+        )
+        ok, msg = send_telegram_message(
+            st.session_state.get("tg_token_input", ""),
+            tg_target,
+            format_premarket_telegram(brief),
+        )
+        if ok:
+            st.success(f"Pre-Market Brief sent to Telegram ({tg_target})!")
+        else:
+            st.error(msg)
+
+    if brief.data_notes:
+        st.info(" | ".join(brief.data_notes))
+
+    g1, g2, g3, g4, g5 = st.columns(5)
+    g1.metric(
+        "GIFT Nifty",
+        f"{brief.gift_nifty:,.1f}" if brief.gift_nifty else "Unavailable",
+        f"{brief.gift_nifty_chg:+.1f} ({brief.gift_nifty_chg_pct:+.2f}%)" if brief.gift_nifty_chg is not None else "",
+    )
+    g2.metric("Expected Open", brief.expected_gap_label, f"Ref Close: {brief.nifty_prev_close:,.1f}")
+    g3.metric("Global View", f"{_bias_color(brief.market_view)} {brief.market_view}", f"Score: {brief.global_score:+d} / 100")
+    g4.metric("PDH / PDL", f"{brief.pdh or 'N/A'}", f"PDL: {brief.pdl or 'N/A'}")
+    g5.metric("OI Walls (CE / PE)", f"{brief.key_call_wall or 'N/A'}", f"PE: {brief.key_put_wall or 'N/A'}")
+
+    st.markdown(f"**🎯 Opening Gameplan:** {brief.recommendation}")
+    st.markdown(f"**🧱 1H SMC Zones:** `{brief.smc_levels_summary}`")
+
+    if brief.global_cues:
+        st.subheader("📊 Live US Futures & Global Macro")
+        cue_df = pd.DataFrame(
+            [
+                {
+                    "Instrument": c.name,
+                    "Symbol": c.symbol,
+                    "Last": c.last,
+                    "Prev Close": c.prev_close,
+                    "Chg %": f"{c.chg_pct:+.2f}%",
+                    "Signal": "🟢" if c.chg_pct > 0.1 else "🔴" if c.chg_pct < -0.1 else "⚪",
+                }
+                for c in brief.global_cues
+            ]
+        )
+        st.dataframe(cue_df, width="stretch", hide_index=True)
+
 # === TAB 6: Production, Telegram & Cloud Guide ===
 with tab6:
     st.subheader("📲 Telegram Bot Setup (Target: +91 9846278548)")
@@ -1035,6 +1106,27 @@ Because free app hosts (like **Streamlit Community Cloud** or **Hugging Face Spa
    - **Hugging Face Spaces / Docker**: Use the included `Dockerfile` (`port 8501`).
    - **Oracle Cloud Always Free Tier**: Free `24/7` ARM VM with 200 GB persistent disk (no sleeping).
 3. **Important NSE Cloud Note**: Public `nseindia.in` often blocks cloud datacenter IPs (`403`). For reliable cloud hosting (and live SENSEX option chains), switch **Data Feed Mode** to **Broker API (DhanHQ)** or **Broker API (Zerodha Kite)** and set `DHAN_CLIENT_ID` + `DHAN_ACCESS_TOKEN` (or Kite keys) in Secrets.
+
+---
+### 🧪 How to Test Signals Using Paper Trading & Your Groww Account
+1. **Paper Trading Inside This App (Start Here)**:
+   - On **Tab 1**, whenever a setup triggers (or looks strong), click **📝 Log Current Setup as Paper Trade**.
+   - Open **Tab 4 (`📒 Trade Journal & OI History`)** to watch **Live Spot**, **Live Option LTP**, **F&O Charges**, and **Unrealized Net P&L (₹)** update automatically.
+   - Click **⚡ Close @ Live LTP** when Target 1 or Hard Spot SL hits. Track 20–30 paper trades to confirm positive **Win Rate** & **Profit Factor (`> 1.3`)**.
+2. **Mirroring 1-Lot Tests on Groww**:
+   - Open the exact suggested contract (e.g., `NIFTY 25550 PE`) in Groww on your phone/web.
+   - Enter only when **Action** is `BUY CE` or `BUY PE` (never during `WAIT (PULLBACK)`), and place a Groww GTT / Alert at the dashboard's **Hard Spot SL** and **Target 1**.
+
+---
+### ⏰ Automated Daily 07:45 AM & 15:45 PM IST Telegram Channel Brief (Even When Mac Is Off)
+A **GitHub Actions workflow** (`.github/workflows/premarket_brief.yml`) is included in your `tradebuddy` repo and runs **Mon–Fri** automatically:
+- **07:45 AM IST** (before `08:00 AM` market prep): US Index Futures (`ES=F`, `NQ=F`, `YM=F`), US VIX, Brent Crude, USD/INR, GIFT Nifty gap, NIFTY PDH/PDL/SMC levels, and trade gameplan.
+- **15:45 PM IST** (after `03:40 PM` close) & **19:30 PM IST** (US open watch).
+
+**To turn it on (one-time, 30 seconds):**
+1. Go to `https://github.com/jitheeshjames96/tradebuddy` → **Settings → Secrets and variables → Actions → New repository secret**.
+2. Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (your numeric ID — or add your bot as Admin to a **Telegram Channel** and add `TELEGRAM_CHANNEL_ID` like `@yourchannel` or `-100xxxxxxxxxx`).
+3. Click the **Actions** tab on GitHub → **Daily Pre-Market & Overnight Futures Brief** → **Run workflow** to test immediately!
         """
     )
     st.caption(

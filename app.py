@@ -15,6 +15,7 @@ from alerts import (
     dispatch_notifications,
     evaluate_trigger,
     format_telegram_alert,
+    resolve_telegram_credentials,
     save_env_values,
     send_telegram_message,
 )
@@ -28,6 +29,12 @@ from analysis.premarket import build_premarket_brief, format_premarket_telegram
 from analysis.risk_manager import compute_risk_plan, estimate_fno_charges
 from analysis.smc_blocks import analyze_smc_blocks
 from analysis.support_resistance import analyze_support_resistance
+from analysis.trade_manager import (
+    manage_open_trades,
+    notify_setup_signal,
+    notify_trade_executed,
+    notify_trade_manual_exit,
+)
 from auth import is_google_oidc_configured, require_google_auth
 from config import INDICES
 from data.broker_adapter import get_config_value, get_providers
@@ -62,12 +69,13 @@ for _nonce_key in ("chart_nonce", "oc_nonce", "journal_nonce", "scanner_nonce", 
         st.session_state[_nonce_key] = 0
 if "seen_trigger_keys" not in st.session_state:
     st.session_state["seen_trigger_keys"] = set()
+_init_tg_token, _init_tg_chat = resolve_telegram_credentials()
 if "tg_token_input" not in st.session_state:
-    st.session_state["tg_token_input"] = get_config_value("TELEGRAM_BOT_TOKEN")
+    st.session_state["tg_token_input"] = _init_tg_token
 if "tg_pending_chat_id" in st.session_state:
     st.session_state["tg_chat_input"] = st.session_state.pop("tg_pending_chat_id")
 elif "tg_chat_input" not in st.session_state:
-    st.session_state["tg_chat_input"] = get_config_value("TELEGRAM_CHAT_ID")
+    st.session_state["tg_chat_input"] = _init_tg_chat
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -284,6 +292,16 @@ with st.sidebar:
         risk_pct = st.number_input("Risk / Trade (%)", min_value=0.25, max_value=5.0, value=1.0, step=0.25)
     with c_r2:
         daily_max_loss_pct = st.number_input("Max Daily Loss (%)", min_value=1.0, max_value=10.0, value=3.0, step=0.5)
+    auto_manage_sl_tgt = st.checkbox(
+        "Auto-Manage SL / T1 Trail / T2 / 15:20 EOD",
+        value=True,
+        help="Automatically trails SL to Breakeven at Target 1, closes trades at Hard SL / Target 2 / 15:20 IST EOD, and sends 5-min Telegram updates.",
+    )
+    auto_exec_paper = st.checkbox(
+        "Auto-Log Triggered Setups as Paper Trades",
+        value=False,
+        help="When checked, valid BUY CE/PE setup triggers automatically open a tracked PAPER_OPEN position.",
+    )
 
     st.divider()
     st.subheader("🚨 Auto-Trigger Alerts")
@@ -296,14 +314,15 @@ with st.sidebar:
     )
     enable_macos_notify = st.checkbox("macOS Desktop Notification", value=True)
     enable_sound = st.checkbox("Alert Sound Chime", value=False)
-    tg_configured = bool(
-        st.session_state.get("tg_token_input", "").strip()
-        and st.session_state.get("tg_chat_input", "").strip().lstrip("-").isdigit()
+    _resolved_tok, _resolved_cid = resolve_telegram_credentials(
+        st.session_state.get("tg_token_input", ""),
+        st.session_state.get("tg_chat_input", ""),
     )
+    tg_configured = bool(_resolved_tok and _resolved_cid)
     enable_telegram = st.checkbox(
-        "Telegram Alert (.env / secrets)",
+        "Telegram Alerts & 5m Trade Updates",
         value=tg_configured,
-        help="Automatically enabled once your Bot Token and numeric Chat ID are linked.",
+        help="Automatically enabled once Bot Token and Chat/Channel ID are linked via Secrets or Guide tab.",
     )
 
     st.divider()
@@ -467,6 +486,47 @@ def render_live_chart_tab() -> None:
     if risk_plan.trading_halted:
         st.error(f"🛑 **DAILY RISK GUARDRAIL:** {risk_plan.halt_reason}")
 
+    tg_sender = (
+        (
+            lambda txt: send_telegram_message(
+                st.session_state.get("tg_token_input", ""),
+                st.session_state.get("tg_chat_input", ""),
+                txt,
+            )
+        )
+        if enable_telegram
+        else None
+    )
+
+    # Manage all open PAPER_OPEN trades (Hard SL, T1 Breakeven Trail, T2, EOD, and 5-min Telegram updates)
+    open_df_live = DB.get_open_paper_trades()
+    if not open_df_live.empty:
+        live_spot_map: Dict[str, float] = {index_key: spot}
+        live_chain_map: Dict[str, pd.DataFrame] = {index_key: oc_res.chain}
+        for open_idx_k in set(open_df_live["index_key"].tolist()):
+            if open_idx_k not in live_spot_map and open_idx_k in INDICES:
+                try:
+                    sub_live = run_full_analysis(
+                        index_key=open_idx_k, ltf=ltf, htf=htf, data_mode=data_mode, selected_expiry=None,
+                        swing_len=swing_len, fvg_atr_ratio=fvg_atr_ratio, reset_cvd_daily=reset_cvd_daily,
+                        zone_tol_pct=zone_tol_pct, cache_bucket=live_bucket,
+                    )
+                    live_spot_map[open_idx_k] = sub_live["spot"]
+                    live_chain_map[open_idx_k] = sub_live["oc_res"].chain
+                except Exception:
+                    pass
+        managed_events = manage_open_trades(
+            db=DB,
+            spot_map=live_spot_map,
+            chain_map=live_chain_map,
+            send_fn=tg_sender,
+            auto_close_enabled=auto_manage_sl_tgt,
+            is_demo=(data_mode == "Demo / Offline"),
+        )
+        for ev in managed_events:
+            if ev.event_type in ("SL_HIT", "TARGET_HIT", "EOD_CLOSE", "T1_TRAIL"):
+                st.info(f"🛡️ **Trade #{ev.trade_id} ({ev.contract}) — {ev.event_type}:** {ev.detail}")
+
     latest_bar_ts = str(live_bundle["ltf_res"].df.index[-1]) if not live_bundle["ltf_res"].df.empty else "na"
     alert = evaluate_trigger(
         index_key=index_key,
@@ -503,10 +563,57 @@ def render_live_chart_tab() -> None:
                 alert,
                 enable_macos_notify=enable_macos_notify,
                 enable_sound=enable_sound,
-                enable_telegram=enable_telegram,
-                telegram_token=st.session_state.get("tg_token_input", ""),
-                telegram_chat_id=st.session_state.get("tg_chat_input", ""),
+                enable_telegram=False,
             )
+        if tg_sender is not None:
+            notify_setup_signal(DB, alert, send_fn=tg_sender, cooldown_seconds=900)
+
+        if (
+            auto_exec_paper
+            and not risk_plan.trading_halted
+            and not DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=900)
+        ):
+            auto_key = f"AUTO_PAPER|{alert.bar_key}"
+            if DB.record_signal(
+                bar_key=auto_key,
+                index_key=alert.index_key,
+                timeframe=alert.timeframe,
+                bias=alert.bias,
+                score=alert.score,
+                spot_entry=alert.spot,
+                entry_zone=alert.entry_zone,
+                stop_loss=alert.invalidation,
+                target=alert.target,
+                lots=risk_plan.recommended_lots,
+                option_contract=opt_contract,
+                option_entry_price=est_opt_ltp,
+                status="PAPER_OPEN",
+                notes="Auto-executed on setup trigger",
+                action=alert.action,
+                target_2=alert.target_2,
+                risk_reward=alert.risk_reward,
+            ):
+                auto_row = DB.get_trade_by_bar_key(auto_key)
+                if auto_row:
+                    notify_trade_executed(
+                        db=DB,
+                        trade_id=int(auto_row["id"]),
+                        index_key=alert.index_key,
+                        timeframe=alert.timeframe,
+                        contract=opt_contract,
+                        action=alert.action,
+                        lots=risk_plan.recommended_lots,
+                        spot_entry=alert.spot,
+                        opt_entry=est_opt_ltp,
+                        stop_loss=alert.invalidation,
+                        target_1=alert.target,
+                        target_2=alert.target_2,
+                        risk_reward=alert.risk_reward,
+                        max_risk_inr=risk_plan.max_risk_inr,
+                        score=alert.score,
+                        bias=alert.bias,
+                        send_fn=tg_sender,
+                    )
 
         banner_msg = (
             f"🚨 **SETUP TRIGGERED ({alert.bias}, Score {alert.score:+d})** — "
@@ -523,7 +630,7 @@ def render_live_chart_tab() -> None:
             f"⏳ **BIAS {conf.bias} (Score {conf.score:+d}) — NOT TRIGGERED YET:** {conf.trigger_status_note}"
         )
 
-    notices = [n for n in (live_bundle["ltf_res"].note, oc_res.note, cvd.divergence_note) if n]
+    notices = [n for n in (live_bundle["ltf_res"].note, oc_res.note) if n]
     if notices:
         st.info(" | ".join(notices))
 
@@ -577,7 +684,9 @@ def render_live_chart_tab() -> None:
                 st.markdown(f"**⛓️ Option Chain & PCR:** {conf.plain_english.get('Option Chain & PCR', '')}")
                 st.markdown(f"**🎯 Simple Gameplan:** {conf.plain_english.get('Simple Gameplan', '')}")
 
-    refresh_badge = f"Auto-refresh: {refresh_choice} (this tab only) • Updated {datetime.now().strftime('%H:%M:%S')}"
+    vol_feed_lbl = live_bundle["ltf_res"].volume_source
+    div_lbl = f" • {cvd.divergence}" if cvd.divergence != "NONE" else ""
+    refresh_badge = f"Auto-refresh: {refresh_choice} (this tab only) • Volume: {vol_feed_lbl}{div_lbl} • Updated {datetime.now().strftime('%H:%M:%S')}"
     st.caption(
         f"💡 {refresh_badge} | Drag to pan • Scroll to zoom • Top-right toolbar: Draw lines/boxes & Eraser"
     )
@@ -628,37 +737,67 @@ def render_live_chart_tab() -> None:
         r4.metric("Est. Charges (RT)", f"₹{risk_plan.est_roundtrip_charges_inr:,.0f}")
 
         if st.button("📝 Log Current Setup as Paper Trade", width="stretch"):
-            manual_key = f"MANUAL|{index_key}|{ltf}|{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            DB.record_signal(
-                bar_key=manual_key,
-                index_key=index_key,
-                timeframe=ltf,
-                bias=conf.bias,
-                score=conf.score,
-                spot_entry=spot,
-                entry_zone=conf.key_entry_zone,
-                stop_loss=conf.invalidation_level,
-                target=conf.target_level,
-                lots=risk_plan.recommended_lots,
-                option_contract=opt_contract,
-                option_entry_price=est_opt_ltp,
-                status="PAPER_OPEN",
-                notes="Logged manually from dashboard",
-                action=tp.action if tp else "",
-                target_2=tp.target_2 if tp else None,
-                risk_reward=tp.risk_reward if tp else None,
-            )
-            DB.record_user_activity(
-                session_id=st.session_state["session_id"],
-                user_email=current_user.email,
-                user_name=current_user.name,
-                auth_provider=current_user.provider,
-                event_type="PAPER_TRADE",
-                detail=f"Logged {opt_contract} @ {est_opt_ltp:.1f} ({risk_plan.recommended_lots} lots)",
-                last_index=index_key,
-                last_timeframe=ltf,
-            )
-            st.success(f"Logged {opt_contract} @ ₹{est_opt_ltp:.1f} ({risk_plan.recommended_lots} lot(s)) to Trade Journal!")
+            if risk_plan.trading_halted:
+                st.error(f"🛑 Trade blocked: {risk_plan.halt_reason}")
+            elif DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=90):
+                st.warning(f"⏳ `{opt_contract}` was already logged moments ago — duplicate entry skipped.")
+            else:
+                manual_key = f"MANUAL|{index_key}|{ltf}|{datetime.now().strftime('%Y%m%d%H%M%S')}"
+                DB.record_signal(
+                    bar_key=manual_key,
+                    index_key=index_key,
+                    timeframe=ltf,
+                    bias=conf.bias,
+                    score=conf.score,
+                    spot_entry=spot,
+                    entry_zone=conf.key_entry_zone,
+                    stop_loss=conf.invalidation_level,
+                    target=conf.target_level,
+                    lots=risk_plan.recommended_lots,
+                    option_contract=opt_contract,
+                    option_entry_price=est_opt_ltp,
+                    status="PAPER_OPEN",
+                    notes="Logged manually from dashboard",
+                    action=tp.action if tp else "",
+                    target_2=tp.target_2 if tp else None,
+                    risk_reward=tp.risk_reward if tp else None,
+                )
+                logged_row = DB.get_trade_by_bar_key(manual_key)
+                tg_ok = False
+                if logged_row and tg_sender is not None:
+                    tg_ok = notify_trade_executed(
+                        db=DB,
+                        trade_id=int(logged_row["id"]),
+                        index_key=index_key,
+                        timeframe=ltf,
+                        contract=opt_contract,
+                        action=tp.action if tp else ("BUY CE" if conf.score >= 0 else "BUY PE"),
+                        lots=risk_plan.recommended_lots,
+                        spot_entry=spot,
+                        opt_entry=est_opt_ltp,
+                        stop_loss=conf.invalidation_level,
+                        target_1=conf.target_level,
+                        target_2=tp.target_2 if tp else None,
+                        risk_reward=tp.risk_reward if tp else None,
+                        max_risk_inr=risk_plan.max_risk_inr,
+                        score=conf.score,
+                        bias=conf.bias,
+                        send_fn=tg_sender,
+                    )
+                DB.record_user_activity(
+                    session_id=st.session_state["session_id"],
+                    user_email=current_user.email,
+                    user_name=current_user.name,
+                    auth_provider=current_user.provider,
+                    event_type="PAPER_TRADE",
+                    detail=f"Logged {opt_contract} @ {est_opt_ltp:.1f} ({risk_plan.recommended_lots} lots)",
+                    last_index=index_key,
+                    last_timeframe=ltf,
+                )
+                tg_note = " Telegram notification sent!" if tg_ok else ""
+                st.success(
+                    f"Logged {opt_contract} @ ₹{est_opt_ltp:.1f} ({risk_plan.recommended_lots} lot(s)) to Trade Journal!{tg_note}"
+                )
 
     with c_right:
         st.subheader("🧱 Active ICT / SMC Zones & Key S/R")
@@ -859,6 +998,28 @@ with tab4:
                     chain_map[idx_k] = sub_b["oc_res"].chain
                 except Exception:
                     pass
+        j_tg_sender = (
+            (
+                lambda txt: send_telegram_message(
+                    st.session_state.get("tg_token_input", ""),
+                    st.session_state.get("tg_chat_input", ""),
+                    txt,
+                )
+            )
+            if enable_telegram
+            else None
+        )
+        j_events = manage_open_trades(
+            db=DB,
+            spot_map=spot_map,
+            chain_map=chain_map,
+            send_fn=j_tg_sender,
+            auto_close_enabled=auto_manage_sl_tgt,
+            is_demo=(data_mode == "Demo / Offline"),
+        )
+        if j_events:
+            journal_df = DB.get_journal(limit=100)
+            stats = DB.get_journal_stats()
         journal_df = enrich_journal_with_live_prices(journal_df, spot_map, chain_map)
 
     open_pnl_sum = (
@@ -906,6 +1067,21 @@ with tab4:
                 chg = estimate_fno_charges(entry_px, exit_opt_px, qty) if exit_opt_px > 0 and entry_px > 0 else 0.0
                 calc_pnl = ((exit_opt_px - entry_px) * qty - chg) if exit_opt_px > 0 and entry_px > 0 else 0.0
                 DB.update_trade_outcome(edit_id, new_status, calc_pnl, exit_opt_px, edit_note)
+                if new_status in ("TARGET_HIT", "SL_HIT", "CLOSED") and enable_telegram:
+                    exit_spot_val = float(row_match.get("live_spot") or spot_map.get(str(row_match["index_key"]), 0.0) or 0.0)
+                    notify_trade_manual_exit(
+                        db=DB,
+                        trade_row=row_match,
+                        outcome_status=new_status,
+                        exit_spot=exit_spot_val,
+                        exit_opt_px=exit_opt_px,
+                        reason=edit_note or f"Marked {new_status} in journal",
+                        send_fn=lambda txt: send_telegram_message(
+                            st.session_state.get("tg_token_input", ""),
+                            st.session_state.get("tg_chat_input", ""),
+                            txt,
+                        ),
+                    )
                 st.success(f"Updated trade #{edit_id} ({new_status}, Net P&L ₹{calc_pnl:+,.0f} after ₹{chg:.0f} charges).")
                 st.rerun()
         with u6:
@@ -916,6 +1092,21 @@ with tab4:
                 chg = estimate_fno_charges(entry_px, live_ltp_default, qty) if live_ltp_default > 0 and entry_px > 0 else 0.0
                 calc_pnl = ((live_ltp_default - entry_px) * qty - chg) if live_ltp_default > 0 and entry_px > 0 else 0.0
                 DB.update_trade_outcome(edit_id, "CLOSED", calc_pnl, live_ltp_default, edit_note or "Closed at live LTP")
+                if enable_telegram:
+                    exit_spot_val = float(row_match.get("live_spot") or spot_map.get(str(row_match["index_key"]), 0.0) or 0.0)
+                    notify_trade_manual_exit(
+                        db=DB,
+                        trade_row=row_match,
+                        outcome_status="CLOSED",
+                        exit_spot=exit_spot_val,
+                        exit_opt_px=live_ltp_default,
+                        reason=edit_note or "Closed manually at live LTP",
+                        send_fn=lambda txt: send_telegram_message(
+                            st.session_state.get("tg_token_input", ""),
+                            st.session_state.get("tg_chat_input", ""),
+                            txt,
+                        ),
+                    )
                 st.success(f"Closed trade #{edit_id} @ ₹{live_ltp_default:.2f} (Net P&L ₹{calc_pnl:+,.0f}).")
                 st.rerun()
     else:

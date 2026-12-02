@@ -96,7 +96,12 @@ def compute_cvd(
     else:
         cvd_trend = "FLAT"
 
-    divergence, div_note = _detect_cvd_divergence(df, cvd, lookback_bars=lookback_bars)
+    divergence, div_note = _detect_cvd_divergence(
+        df,
+        cvd,
+        lookback_bars=lookback_bars,
+        reset_daily=reset_daily,
+    )
 
     return CVDAnalysis(
         series=series,
@@ -113,14 +118,31 @@ def _detect_cvd_divergence(
     df: pd.DataFrame,
     cvd: pd.Series,
     lookback_bars: int = 24,
+    reset_daily: bool = True,
 ) -> tuple[str, str]:
-    """Compare earlier half vs recent half of lookback window for Price vs CVD divergence."""
-    if len(df) < max(12, lookback_bars):
+    """Compare earlier half vs recent half of lookback window within the same session for divergence."""
+    session_df = df
+    session_cvd = cvd
+    if reset_daily and hasattr(df.index, "date") and len(df) > 0:
+        latest_date = df.index.date[-1]
+        same_day = df.index.date == latest_date
+        session_df = df.loc[same_day]
+        session_cvd = cvd.loc[same_day]
+
+    # Exclude zero-volume proxy edge bars that carry no order-flow signal
+    vol_mask = session_df["volume"].astype(float).fillna(0.0) > 0
+    if vol_mask.any():
+        session_df = session_df.loc[vol_mask]
+        session_cvd = session_cvd.loc[vol_mask]
+
+    if len(session_df) < max(12, min(lookback_bars, 16)):
         return "NONE", ""
 
-    window_df = df.iloc[-lookback_bars:]
-    window_cvd = cvd.iloc[-lookback_bars:]
+    window_df = session_df.iloc[-lookback_bars:]
+    window_cvd = session_cvd.iloc[-lookback_bars:]
     mid = len(window_df) // 2
+    if mid < 6 or (len(window_df) - mid) < 6:
+        return "NONE", ""
 
     p1_low = float(window_df["low"].iloc[:mid].min())
     p2_low = float(window_df["low"].iloc[mid:].min())
@@ -132,15 +154,21 @@ def _detect_cvd_divergence(
     c1_high = float(window_cvd.iloc[:mid].max())
     c2_high = float(window_cvd.iloc[mid:].max())
 
-    # Bullish divergence: Price lower low, CVD higher low (absorption)
-    if p2_low < p1_low and c2_low > c1_low:
+    ref_price = float(window_df["close"].iloc[-1])
+    min_price_sep = max(2.0, ref_price * 0.00025)
+    cvd_span = float(window_cvd.max() - window_cvd.min())
+    min_cvd_sep = max(1e-6, cvd_span * 0.04)
+    latest_cvd = float(window_cvd.iloc[-1])
+
+    # Bullish divergence: Meaningful lower low in price while CVD holds clearly higher low and is turning up
+    if (p1_low - p2_low) >= min_price_sep and (c2_low - c1_low) >= min_cvd_sep and latest_cvd > c2_low:
         return (
             "BULLISH_DIV",
             f"Bullish CVD Divergence: Price made lower low ({p2_low:.1f} < {p1_low:.1f}) while CVD held higher low.",
         )
 
-    # Bearish divergence: Price higher high, CVD lower high (exhaustion / passive selling)
-    if p2_high > p1_high and c2_high < c1_high:
+    # Bearish divergence: Meaningful higher high in price while CVD makes clearly lower high and stays weak
+    if (p2_high - p1_high) >= min_price_sep and (c1_high - c2_high) >= min_cvd_sep and latest_cvd < c2_high:
         return (
             "BEARISH_DIV",
             f"Bearish CVD Divergence: Price made higher high ({p2_high:.1f} > {p1_high:.1f}) while CVD made lower high.",

@@ -145,7 +145,12 @@ class TradingStorage:
                         option_exit_price {real_col} DEFAULT 0,
                         status TEXT NOT NULL DEFAULT 'SIGNAL',
                         pnl_inr {real_col} DEFAULT 0,
-                        notes TEXT DEFAULT ''
+                        notes TEXT DEFAULT '',
+                        t1_hit INTEGER DEFAULT 0,
+                        last_update_at TEXT DEFAULT '',
+                        last_notified_spot {real_col} DEFAULT 0,
+                        last_notified_ltp {real_col} DEFAULT 0,
+                        closed_at TEXT DEFAULT ''
                     )
                     """
                 )
@@ -197,12 +202,27 @@ class TradingStorage:
                     )
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS telegram_notifications (
+                        dedup_key TEXT PRIMARY KEY,
+                        category TEXT NOT NULL,
+                        last_sent_at TEXT NOT NULL,
+                        payload_hash TEXT DEFAULT ''
+                    )
+                    """
+                )
 
                 # Safe schema migration for existing databases
                 extra_cols = [
                     ("action", "TEXT DEFAULT ''"),
                     ("target_2", f"{real_col}"),
                     ("risk_reward", f"{real_col}"),
+                    ("t1_hit", "INTEGER DEFAULT 0"),
+                    ("last_update_at", "TEXT DEFAULT ''"),
+                    ("last_notified_spot", f"{real_col} DEFAULT 0"),
+                    ("last_notified_ltp", f"{real_col} DEFAULT 0"),
+                    ("closed_at", "TEXT DEFAULT ''"),
                 ]
                 if self.is_postgres:
                     for col_name, col_def in extra_cols:
@@ -298,14 +318,26 @@ class TradingStorage:
         notes: str = "",
     ) -> None:
         """Update status and realized/paper P&L of a journal entry."""
+        closed_at = (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if status in ("TARGET_HIT", "SL_HIT", "CLOSED")
+            else ""
+        )
         sql = self._ph(
             """
             UPDATE trade_journal
-            SET status = ?, pnl_inr = ?, option_exit_price = ?, notes = ?
+            SET status = ?, pnl_inr = ?, option_exit_price = ?, notes = ?, closed_at = ?
             WHERE id = ?
             """
         )
-        params = (status, round(float(pnl_inr), 2), round(float(option_exit_price), 2), notes, int(trade_id))
+        params = (
+            status,
+            round(float(pnl_inr), 2),
+            round(float(option_exit_price), 2),
+            notes,
+            closed_at,
+            int(trade_id),
+        )
         with self._connect() as conn:
             if self.is_postgres:
                 with conn.cursor() as cur:
@@ -313,6 +345,165 @@ class TradingStorage:
             else:
                 conn.execute(sql, params)
             conn.commit()
+
+    def get_trade_by_bar_key(self, bar_key: str) -> Optional[Dict[str, Any]]:
+        """Fetch a single trade_journal row by unique bar_key."""
+        sql = self._ph("SELECT * FROM trade_journal WHERE bar_key = ? LIMIT 1")
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (bar_key,))
+                    row = cur.fetchone()
+                return dict(row) if row else None
+            row = conn.execute(sql, (bar_key,)).fetchone()
+            return dict(row) if row else None
+
+    def get_open_paper_trades(self) -> pd.DataFrame:
+        """Return all active PAPER_OPEN trades ordered oldest-first."""
+        sql = "SELECT * FROM trade_journal WHERE status = 'PAPER_OPEN' ORDER BY id ASC"
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+                    rows = cur.fetchall()
+                return pd.DataFrame(rows)
+            return pd.read_sql_query(sql, conn)
+
+    def has_recent_open_paper_trade(
+        self,
+        index_key: str,
+        option_contract: str,
+        max_age_seconds: int = 90,
+        now_dt: Optional[datetime] = None,
+    ) -> bool:
+        """Prevent accidental duplicate paper entries for the same contract inside cooldown."""
+        now = now_dt or datetime.now()
+        sql = self._ph(
+            """
+            SELECT created_at FROM trade_journal
+            WHERE status = 'PAPER_OPEN' AND index_key = ? AND option_contract = ?
+            ORDER BY id DESC LIMIT 1
+            """
+        )
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (index_key, option_contract))
+                    row = cur.fetchone()
+            else:
+                row = conn.execute(sql, (index_key, option_contract)).fetchone()
+        if not row:
+            return False
+        try:
+            created_dt = datetime.strptime(str(row["created_at"]), "%Y-%m-%d %H:%M:%S")
+            return (now - created_dt).total_seconds() < max_age_seconds
+        except Exception:
+            return False
+
+    def trail_trade_stop_loss(
+        self,
+        trade_id: int,
+        new_stop_loss: float,
+        notes: str,
+        mark_t1_hit: bool = True,
+    ) -> None:
+        """Update Stop Loss (e.g., to Breakeven after Target 1) and record milestone."""
+        sql = self._ph(
+            """
+            UPDATE trade_journal
+            SET stop_loss = ?, t1_hit = ?, notes = ?
+            WHERE id = ?
+            """
+        )
+        params = (round(float(new_stop_loss), 2), 1 if mark_t1_hit else 0, notes, int(trade_id))
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, params)
+            else:
+                conn.execute(sql, params)
+            conn.commit()
+
+    def mark_trade_update_sent(
+        self,
+        trade_id: int,
+        spot: float,
+        opt_ltp: float,
+        sent_at: Optional[datetime] = None,
+    ) -> None:
+        """Record timestamp & price of the latest 5-minute Telegram trade progress update."""
+        ts = (sent_at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+        sql = self._ph(
+            """
+            UPDATE trade_journal
+            SET last_update_at = ?, last_notified_spot = ?, last_notified_ltp = ?
+            WHERE id = ?
+            """
+        )
+        params = (ts, round(float(spot), 2), round(float(opt_ltp), 2), int(trade_id))
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, params)
+            else:
+                conn.execute(sql, params)
+            conn.commit()
+
+    def claim_notification(
+        self,
+        dedup_key: str,
+        category: str,
+        min_interval_seconds: int = 0,
+        payload_hash: str = "",
+        now_dt: Optional[datetime] = None,
+    ) -> bool:
+        """Atomically reserve a persistent Telegram notification slot to eliminate duplicates.
+
+        If min_interval_seconds <= 0, dedup_key can only be claimed once ever.
+        If min_interval_seconds > 0, returns False while cooldown is active (or payload matches inside cooldown).
+        """
+        now = now_dt or datetime.now()
+        now_str = now.strftime("%Y-%m-%d %H:%M:%S")
+        sel_sql = self._ph("SELECT last_sent_at, payload_hash FROM telegram_notifications WHERE dedup_key = ?")
+        upsert_sql = self._ph(
+            """
+            INSERT INTO telegram_notifications (dedup_key, category, last_sent_at, payload_hash)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(dedup_key) DO UPDATE SET
+                category = EXCLUDED.category,
+                last_sent_at = EXCLUDED.last_sent_at,
+                payload_hash = EXCLUDED.payload_hash
+            """
+        )
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sel_sql, (dedup_key,))
+                    existing = cur.fetchone()
+                    if existing is not None:
+                        if min_interval_seconds <= 0:
+                            return False
+                        try:
+                            prev_dt = datetime.strptime(str(existing["last_sent_at"]), "%Y-%m-%d %H:%M:%S")
+                            if (now - prev_dt).total_seconds() < min_interval_seconds:
+                                return False
+                        except Exception:
+                            pass
+                    cur.execute(upsert_sql, (dedup_key, category, now_str, payload_hash))
+            else:
+                existing = conn.execute(sel_sql, (dedup_key,)).fetchone()
+                if existing is not None:
+                    if min_interval_seconds <= 0:
+                        return False
+                    try:
+                        prev_dt = datetime.strptime(str(existing["last_sent_at"]), "%Y-%m-%d %H:%M:%S")
+                        if (now - prev_dt).total_seconds() < min_interval_seconds:
+                            return False
+                    except Exception:
+                        pass
+                conn.execute(upsert_sql, (dedup_key, category, now_str, payload_hash))
+            conn.commit()
+            return True
 
     def get_journal(self, limit: int = 100) -> pd.DataFrame:
         """Return recent journal rows as DataFrame."""

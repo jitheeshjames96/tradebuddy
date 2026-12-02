@@ -6,10 +6,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import requests
 
 from analysis.confluence import ConfluenceResult
+from config import IST_TIMEZONE
 
 
 @dataclass
@@ -130,10 +132,155 @@ def detect_telegram_chat_id(bot_token: str, timeout: int = 8) -> Tuple[Optional[
     return None, "Could not find a chat_id in recent updates. Send 'hi' to your bot and retry."
 
 
+def resolve_telegram_credentials(bot_token: str = "", chat_id: str = "") -> Tuple[str, str]:
+    """Resolve Telegram Bot Token and destination Chat/Channel ID from inputs, env, or Secrets."""
+    token = _resolve_secret("TELEGRAM_BOT_TOKEN", bot_token)
+    cid = (
+        _resolve_secret("TELEGRAM_CHAT_ID", chat_id)
+        or _resolve_secret("TELEGRAM_CHANNEL_ID", "")
+    )
+    return token, cid
+
+
+def is_indian_market_open(now_ist: Optional[datetime] = None) -> bool:
+    """Return True during NSE/BSE live session (Mon-Fri 09:15-15:30 IST)."""
+    now = now_ist or datetime.now(ZoneInfo(IST_TIMEZONE))
+    if now.weekday() >= 5:
+        return False
+    hhmm = now.hour * 60 + now.minute
+    return (9 * 60 + 15) <= hhmm <= (15 * 60 + 30)
+
+
+def format_trade_executed_telegram(
+    trade_id: int,
+    index_key: str,
+    timeframe: str,
+    contract: str,
+    action: str,
+    lots: int,
+    qty: int,
+    spot_entry: float,
+    opt_entry: float,
+    stop_loss: Optional[float],
+    target_1: Optional[float],
+    target_2: Optional[float],
+    risk_reward: Optional[float],
+    max_risk_inr: float,
+    score: int,
+    bias: str,
+    timestamp_ist: Optional[str] = None,
+) -> str:
+    """Format instant Telegram notification when a paper/setup trade is executed."""
+    ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M:%S IST")
+    rr_txt = f"1:{risk_reward:.2f}" if risk_reward else "N/A"
+    emoji = "🟢" if "CE" in contract or score > 0 else "🔴"
+    return (
+        f"🚀 <b>TRADE EXECUTED (#{trade_id})</b>\n"
+        f"{emoji} <b>{action or 'ENTER'}: {contract}</b> ({index_key} {timeframe})\n"
+        f"Score: <b>{score:+d}/100</b> ({bias})\n"
+        f"Spot Entry: <code>{spot_entry:.2f}</code> | Option Entry: <code>₹{opt_entry:.2f}</code>\n"
+        f"Size: <b>{lots} lot(s)</b> ({qty} qty) | Max Risk: <code>₹{max_risk_inr:,.0f}</code>\n"
+        f"Hard Spot SL: <code>{stop_loss if stop_loss is not None else 'N/A'}</code>\n"
+        f"Target 1: <code>{target_1 if target_1 is not None else 'N/A'}</code> (R:R {rr_txt}) | "
+        f"Target 2: <code>{target_2 if target_2 is not None else 'N/A'}</code>\n"
+        f"Time: {ts}"
+    )
+
+
+def format_trade_5min_update_telegram(
+    trade_id: int,
+    contract: str,
+    index_key: str,
+    spot_entry: float,
+    live_spot: float,
+    opt_entry: float,
+    live_opt_ltp: float,
+    stop_loss: Optional[float],
+    target_1: Optional[float],
+    target_2: Optional[float],
+    unrealized_pnl: float,
+    t1_hit: bool = False,
+    timestamp_ist: Optional[str] = None,
+) -> str:
+    """Format concise 5-minute progress update for an active PAPER_OPEN trade."""
+    ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M IST")
+    pnl_emoji = "🟢" if unrealized_pnl >= 0 else "🔴"
+    sl_dist = f"{abs(live_spot - stop_loss):.1f} pts" if stop_loss is not None else "N/A"
+    next_tgt = target_2 if (t1_hit and target_2 is not None) else target_1
+    tgt_label = "T2" if (t1_hit and target_2 is not None) else "T1"
+    tgt_dist = f"{abs(next_tgt - live_spot):.1f} pts" if next_tgt is not None else "N/A"
+    t1_tag = " | 🛡️ T1 Secured (BE SL)" if t1_hit else ""
+    return (
+        f"⏱️ <b>5m UPDATE #{trade_id} — {contract}</b>{t1_tag}\n"
+        f"Spot: <code>{live_spot:.2f}</code> (Entry {spot_entry:.2f}) | "
+        f"LTP: <code>₹{live_opt_ltp:.2f}</code> (Entry ₹{opt_entry:.2f})\n"
+        f"{pnl_emoji} Unrealized Net P&L: <b>₹{unrealized_pnl:+,.0f}</b>\n"
+        f"SL: <code>{stop_loss if stop_loss is not None else 'N/A'}</code> ({sl_dist} away) | "
+        f"{tgt_label}: <code>{next_tgt if next_tgt is not None else 'N/A'}</code> ({tgt_dist} away)\n"
+        f"Index: {index_key} | {ts}"
+    )
+
+
+def format_trade_milestone_telegram(
+    trade_id: int,
+    contract: str,
+    live_spot: float,
+    live_opt_ltp: float,
+    target_1: float,
+    new_stop_loss: float,
+    target_2: Optional[float],
+    unrealized_pnl: float,
+    timestamp_ist: Optional[str] = None,
+) -> str:
+    """Format Target 1 milestone notification with trailing Stop Loss to Breakeven."""
+    ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M IST")
+    return (
+        f"🛡️ <b>T1 HIT (#{trade_id}) — SL TRAILED TO BREAKEVEN</b>\n"
+        f"Contract: <b>{contract}</b>\n"
+        f"Spot crossed T1 <code>{target_1:.2f}</code> (Now: <code>{live_spot:.2f}</code>)\n"
+        f"Option LTP: <code>₹{live_opt_ltp:.2f}</code> | Open Net P&L: <b>₹{unrealized_pnl:+,.0f}</b>\n"
+        f"New Spot SL: <code>{new_stop_loss:.2f}</code> (Risk-Free) | Next Target: <code>{target_2 or 'Trail'}</code>\n"
+        f"Time: {ts}"
+    )
+
+
+def format_trade_closed_telegram(
+    trade_id: int,
+    contract: str,
+    outcome_status: str,
+    reason: str,
+    spot_entry: float,
+    exit_spot: float,
+    opt_entry: float,
+    opt_exit: float,
+    lots: int,
+    charges: float,
+    net_pnl: float,
+    timestamp_ist: Optional[str] = None,
+) -> str:
+    """Format final trade exit notification (SL Hit, Target Hit, EOD, or Manual Close)."""
+    ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M:%S IST")
+    if outcome_status == "TARGET_HIT" or net_pnl > 0:
+        header = f"🎯 <b>{outcome_status} — TRADE CLOSED (#{trade_id})</b>"
+    elif outcome_status == "SL_HIT":
+        header = f"🛑 <b>SL HIT — TRADE CLOSED (#{trade_id})</b>"
+    else:
+        header = f"⚡ <b>TRADE CLOSED (#{trade_id} • {outcome_status})</b>"
+    ret_pct = ((opt_exit - opt_entry) / opt_entry * 100.0) if opt_entry > 0 else 0.0
+    return (
+        f"{header}\n"
+        f"Contract: <b>{contract}</b> ({lots} lot(s))\n"
+        f"Reason: {reason}\n"
+        f"Spot: <code>{spot_entry:.2f}</code> → <code>{exit_spot:.2f}</code>\n"
+        f"Option LTP: <code>₹{opt_entry:.2f}</code> → <code>₹{opt_exit:.2f}</code> ({ret_pct:+.1f}%)\n"
+        f"Final Net P&L: <b>₹{net_pnl:+,.0f}</b> (Est. Charges: ₹{charges:.0f})\n"
+        f"Time: {ts}"
+    )
+
+
 def send_telegram_message(bot_token: str, chat_id: str, html_text: str, timeout: int = 8) -> Tuple[bool, str]:
     """Send an HTML-formatted message via Telegram Bot API."""
-    token = _resolve_secret("TELEGRAM_BOT_TOKEN", bot_token)
-    cid = _resolve_secret("TELEGRAM_CHAT_ID", chat_id)
+    token, cid = resolve_telegram_credentials(bot_token, chat_id)
     if not token or not cid:
         return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID."
 

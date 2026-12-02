@@ -96,10 +96,10 @@ class YahooMarketDataProvider(MarketDataProvider):
                 )
                 proxy_df = _normalize_yf_df(proxy_raw)
                 if not proxy_df.empty and (proxy_df["volume"] > 0).any():
-                    aligned_vol = proxy_df["volume"].reindex(df.index, method="nearest", tolerance=pd.Timedelta("15min"))
+                    aligned_vol = proxy_df["volume"].reindex(df.index, method="nearest", tolerance=pd.Timedelta("5min"))
                     df["volume"] = aligned_vol.fillna(0).astype(float)
-                    volume_source = "etf_proxy"
-                    note = f"Spot volume unavailable; CVD uses {cfg.volume_proxy_symbol} volume proxy."
+                    volume_source = f"etf_proxy ({cfg.volume_proxy_symbol})"
+                    note = ""
                 else:
                     volume_source = "unavailable"
                     note = "Spot volume is 0 and ETF proxy had no volume."

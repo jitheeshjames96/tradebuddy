@@ -56,3 +56,20 @@ def test_support_resistance_pdh_pdl_and_orb():
     assert sr.orl == 24160.0
     assert sr.nearest_support is not None
     assert sr.nearest_resistance is not None
+
+
+def test_cvd_reset_across_days_does_not_trigger_false_divergence():
+    # Yesterday built huge positive CVD, today resets at 09:15 and makes higher price highs -> must NOT false-trigger BEARISH_DIV
+    idx_day1 = pd.date_range("2026-12-01 14:15+05:30", periods=14, freq="5min")
+    idx_day2 = pd.date_range("2026-12-02 09:15+05:30", periods=10, freq="5min")
+    idx = idx_day1.append(idx_day2)
+    rows = []
+    for i in range(14):
+        p = 25500 + i * 2
+        rows.append({"open": p, "high": p + 5, "low": p, "close": p + 5, "volume": 5000})
+    for i in range(10):
+        p = 25540 + i * 3
+        rows.append({"open": p, "high": p + 5, "low": p, "close": p + 5, "volume": 1000})
+    df = pd.DataFrame(rows, index=idx)
+    res = compute_cvd(df, reset_daily=True)
+    assert res.divergence == "NONE"

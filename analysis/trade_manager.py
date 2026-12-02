@@ -349,6 +349,7 @@ def manage_open_trades(
 
         bucket_5m = int(now_naive.timestamp() // 300)
         if db.claim_notification(f"UPD5M|{trade_id}|{bucket_5m}", "UPD5M", min_interval_seconds=270, now_dt=now_naive):
+            gross_pnl = round((mark_px - entry_px) * qty, 2) if (entry_px > 0 and mark_px > 0 and qty > 0) else 0.0
             ok, _ = send_fn(
                 format_trade_5min_update_telegram(
                     trade_id=trade_id,
@@ -363,6 +364,10 @@ def manage_open_trades(
                     target_2=target_2,
                     unrealized_pnl=net_pnl,
                     t1_hit=t1_hit,
+                    gross_pnl=gross_pnl,
+                    charges=charges,
+                    lots=lots,
+                    qty=qty,
                 )
             )
             if ok:

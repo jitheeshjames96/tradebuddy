@@ -201,20 +201,31 @@ def format_trade_5min_update_telegram(
     unrealized_pnl: float,
     t1_hit: bool = False,
     timestamp_ist: Optional[str] = None,
+    gross_pnl: Optional[float] = None,
+    charges: Optional[float] = None,
+    lots: int = 1,
+    qty: int = 0,
 ) -> str:
-    """Format concise 5-minute progress update for an active PAPER_OPEN trade."""
+    """Format concise 5-minute progress update with full P&L breakdown for an active PAPER_OPEN trade."""
     ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M IST")
     pnl_emoji = "🟢" if unrealized_pnl >= 0 else "🔴"
+    ret_pct = ((live_opt_ltp - opt_entry) / opt_entry * 100.0) if opt_entry > 0 else 0.0
     sl_dist = f"{abs(live_spot - stop_loss):.1f} pts" if stop_loss is not None else "N/A"
     next_tgt = target_2 if (t1_hit and target_2 is not None) else target_1
     tgt_label = "T2" if (t1_hit and target_2 is not None) else "T1"
     tgt_dist = f"{abs(next_tgt - live_spot):.1f} pts" if next_tgt is not None else "N/A"
     t1_tag = " | 🛡️ T1 Secured (BE SL)" if t1_hit else ""
+    qty_txt = f" ({lots}L / {qty} qty)" if qty > 0 else f" ({lots}L)"
+    pnl_detail = (
+        f" (Gross: ₹{gross_pnl:+,.0f} | Charges: ₹{charges:.0f})"
+        if (gross_pnl is not None and charges is not None)
+        else ""
+    )
     return (
-        f"⏱️ <b>5m UPDATE #{trade_id} — {contract}</b>{t1_tag}\n"
+        f"⏱️ <b>5m UPDATE #{trade_id} — {contract}{qty_txt}</b>{t1_tag}\n"
         f"Spot: <code>{live_spot:.2f}</code> (Entry {spot_entry:.2f}) | "
-        f"LTP: <code>₹{live_opt_ltp:.2f}</code> (Entry ₹{opt_entry:.2f})\n"
-        f"{pnl_emoji} Unrealized Net P&L: <b>₹{unrealized_pnl:+,.0f}</b>\n"
+        f"Option LTP: <code>₹{live_opt_ltp:.2f}</code> (Entry ₹{opt_entry:.2f}, {ret_pct:+.1f}%)\n"
+        f"{pnl_emoji} <b>Open P&amp;L: ₹{unrealized_pnl:+,.0f}</b>{pnl_detail}\n"
         f"SL: <code>{stop_loss if stop_loss is not None else 'N/A'}</code> ({sl_dist} away) | "
         f"{tgt_label}: <code>{next_tgt if next_tgt is not None else 'N/A'}</code> ({tgt_dist} away)\n"
         f"Index: {index_key} | {ts}"

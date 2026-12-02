@@ -6,13 +6,19 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import quote, unquote
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from analysis.risk_manager import estimate_fno_charges
-from config import INDICES
+from config import INDICES, IST_TIMEZONE
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "trading_data.db"
+
+
+def _now_ist() -> datetime:
+    """Return current wall-clock time in IST (Asia/Kolkata) as naive datetime for consistent cloud/local DB logs."""
+    return datetime.now(ZoneInfo(IST_TIMEZONE)).replace(tzinfo=None)
 
 
 def _resolve_database_url(override: Optional[str] = None) -> str:
@@ -257,7 +263,7 @@ class TradingStorage:
         risk_reward: Optional[float] = None,
     ) -> bool:
         """Insert a signal or paper trade once per unique bar_key. Returns True if inserted."""
-        now = datetime.now()
+        now = _now_ist()
         direction = "BULLISH" if score >= 0 else "BEARISH"
         act = action or ("BUY CE" if score >= 0 else "BUY PE")
         params = (
@@ -319,7 +325,7 @@ class TradingStorage:
     ) -> None:
         """Update status and realized/paper P&L of a journal entry."""
         closed_at = (
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _now_ist().strftime("%Y-%m-%d %H:%M:%S")
             if status in ("TARGET_HIT", "SL_HIT", "CLOSED")
             else ""
         )
@@ -377,7 +383,7 @@ class TradingStorage:
         now_dt: Optional[datetime] = None,
     ) -> bool:
         """Prevent accidental duplicate paper entries for the same contract inside cooldown."""
-        now = now_dt or datetime.now()
+        now = now_dt or _now_ist()
         sql = self._ph(
             """
             SELECT created_at FROM trade_journal
@@ -432,7 +438,7 @@ class TradingStorage:
         sent_at: Optional[datetime] = None,
     ) -> None:
         """Record timestamp & price of the latest 5-minute Telegram trade progress update."""
-        ts = (sent_at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+        ts = (sent_at or _now_ist()).strftime("%Y-%m-%d %H:%M:%S")
         sql = self._ph(
             """
             UPDATE trade_journal
@@ -462,7 +468,7 @@ class TradingStorage:
         If min_interval_seconds <= 0, dedup_key can only be claimed once ever.
         If min_interval_seconds > 0, returns False while cooldown is active (or payload matches inside cooldown).
         """
-        now = now_dt or datetime.now()
+        now = now_dt or _now_ist()
         now_str = now.strftime("%Y-%m-%d %H:%M:%S")
         sel_sql = self._ph("SELECT last_sent_at, payload_hash FROM telegram_notifications WHERE dedup_key = ?")
         upsert_sql = self._ph(
@@ -518,7 +524,7 @@ class TradingStorage:
 
     def get_daily_pnl(self, target_date: Optional[str] = None) -> float:
         """Sum P&L for today (or specified YYYY-MM-DD) for daily loss guardrail."""
-        day = target_date or date.today().strftime("%Y-%m-%d")
+        day = target_date or _now_ist().strftime("%Y-%m-%d")
         sql = self._ph("SELECT COALESCE(SUM(pnl_inr), 0.0) AS total FROM trade_journal WHERE trade_date = ?")
         with self._connect() as conn:
             if self.is_postgres:
@@ -572,7 +578,7 @@ class TradingStorage:
         min_interval_seconds: int = 120,
     ) -> bool:
         """Persist an intraday OI/PCR snapshot if enough time elapsed since last snapshot."""
-        now = datetime.now()
+        now = _now_ist()
         check_sql = self._ph(
             """
             SELECT captured_at FROM oi_snapshots
@@ -657,7 +663,7 @@ class TradingStorage:
         log_event: bool = True,
     ) -> None:
         """Upsert user session metrics and optionally append an audit event."""
-        now_dt = datetime.now()
+        now_dt = _now_ist()
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         today_str = now_dt.strftime("%Y-%m-%d")
         pv_inc = 1 if event_type in ("LOGIN", "PAGE_VIEW") else 0
@@ -712,7 +718,7 @@ class TradingStorage:
 
     def get_admin_insights(self, limit: int = 200) -> Dict[str, Any]:
         """Return user analytics, session history, DAU counts, and activity audit logs."""
-        today_str = date.today().strftime("%Y-%m-%d")
+        today_str = _now_ist().strftime("%Y-%m-%d")
         with self._connect() as conn:
             if self.is_postgres:
                 with conn.cursor() as cur:

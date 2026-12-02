@@ -105,10 +105,13 @@ def test_open_trade_5min_updates_t1_trail_and_t2_close(tmp_path: Path):
     assert evs == []
     assert len(sent) == 1
 
-    # 3. At +5m -> sends 5m update; calling again 20s later or same price does NOT duplicate
+    # 3. At +5m -> sends 5m update with Net P&L, Gross P&L & Charges; calling again 20s later or same price does NOT duplicate
     evs = manage_open_trades(db, {"NIFTY": 25525.0}, {"NIFTY": chain}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=5))
     assert len(evs) == 1 and evs[0].event_type == "UPDATE_5M"
     assert len(sent) == 2
+    assert "Open P&amp;L:" in sent[1]
+    assert "Gross:" in sent[1] and "Charges:" in sent[1]
+    assert "+12.5%" in sent[1]
     evs_dup = manage_open_trades(db, {"NIFTY": 25525.0}, {"NIFTY": chain}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=5, seconds=20))
     assert evs_dup == []
     assert len(sent) == 2

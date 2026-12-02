@@ -168,6 +168,35 @@ class TradingStorage:
                     )
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        user_email TEXT NOT NULL,
+                        user_name TEXT NOT NULL,
+                        auth_provider TEXT NOT NULL,
+                        session_date TEXT NOT NULL,
+                        first_seen_at TEXT NOT NULL,
+                        last_seen_at TEXT NOT NULL,
+                        page_views INTEGER DEFAULT 1,
+                        actions_count INTEGER DEFAULT 0,
+                        last_index TEXT DEFAULT 'NIFTY',
+                        last_timeframe TEXT DEFAULT '5m'
+                    )
+                    """
+                )
+                cur.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS user_activity_logs (
+                        id {id_col},
+                        occurred_at TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        user_email TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        detail TEXT DEFAULT ''
+                    )
+                    """
+                )
 
                 # Safe schema migration for existing databases
                 extra_cols = [
@@ -423,6 +452,132 @@ class TradingStorage:
         if not df.empty:
             df = df.iloc[::-1].reset_index(drop=True)
         return df
+
+    def record_user_activity(
+        self,
+        session_id: str,
+        user_email: str,
+        user_name: str,
+        auth_provider: str,
+        event_type: str,
+        detail: str = "",
+        last_index: str = "NIFTY",
+        last_timeframe: str = "5m",
+        log_event: bool = True,
+    ) -> None:
+        """Upsert user session metrics and optionally append an audit event."""
+        now_dt = datetime.now()
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        today_str = now_dt.strftime("%Y-%m-%d")
+        pv_inc = 1 if event_type in ("LOGIN", "PAGE_VIEW") else 0
+        act_inc = 1 if event_type not in ("LOGIN", "PAGE_VIEW", "HEARTBEAT") else 0
+
+        upsert_sql = self._ph(
+            """
+            INSERT INTO user_sessions (
+                session_id, user_email, user_name, auth_provider, session_date,
+                first_seen_at, last_seen_at, page_views, actions_count, last_index, last_timeframe
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                user_email = EXCLUDED.user_email,
+                user_name = EXCLUDED.user_name,
+                last_seen_at = EXCLUDED.last_seen_at,
+                page_views = user_sessions.page_views + EXCLUDED.page_views,
+                actions_count = user_sessions.actions_count + EXCLUDED.actions_count,
+                last_index = EXCLUDED.last_index,
+                last_timeframe = EXCLUDED.last_timeframe
+            """
+        )
+        upsert_params = (
+            session_id,
+            user_email.lower(),
+            user_name,
+            auth_provider,
+            today_str,
+            now_str,
+            now_str,
+            pv_inc,
+            act_inc,
+            last_index,
+            last_timeframe,
+        )
+        log_sql = self._ph(
+            """
+            INSERT INTO user_activity_logs (occurred_at, session_id, user_email, event_type, detail)
+            VALUES (?, ?, ?, ?, ?)
+            """
+        )
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(upsert_sql, upsert_params)
+                    if log_event:
+                        cur.execute(log_sql, (now_str, session_id, user_email.lower(), event_type, detail))
+            else:
+                conn.execute(upsert_sql, upsert_params)
+                if log_event:
+                    conn.execute(log_sql, (now_str, session_id, user_email.lower(), event_type, detail))
+            conn.commit()
+
+    def get_admin_insights(self, limit: int = 200) -> Dict[str, Any]:
+        """Return user analytics, session history, DAU counts, and activity audit logs."""
+        today_str = date.today().strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM user_sessions ORDER BY last_seen_at DESC LIMIT %s", (int(limit),))
+                    sess_df = pd.DataFrame(cur.fetchall())
+                    cur.execute("SELECT * FROM user_activity_logs ORDER BY id DESC LIMIT %s", (int(limit),))
+                    act_df = pd.DataFrame(cur.fetchall())
+            else:
+                sess_df = pd.read_sql_query(
+                    "SELECT * FROM user_sessions ORDER BY last_seen_at DESC LIMIT ?", conn, params=(int(limit),)
+                )
+                act_df = pd.read_sql_query(
+                    "SELECT * FROM user_activity_logs ORDER BY id DESC LIMIT ?", conn, params=(int(limit),)
+                )
+
+        if sess_df.empty:
+            return {
+                "total_unique_users": 0,
+                "active_sessions_today": 0,
+                "total_sessions": 0,
+                "total_events": int(len(act_df)),
+                "users_summary": pd.DataFrame(),
+                "recent_sessions": sess_df,
+                "recent_activity": act_df,
+                "daily_active_users": pd.DataFrame(),
+            }
+
+        users_summary = (
+            sess_df.groupby(["user_email", "user_name", "auth_provider"], as_index=False)
+            .agg(
+                sessions=("session_id", "count"),
+                page_views=("page_views", "sum"),
+                actions=("actions_count", "sum"),
+                first_seen=("first_seen_at", "min"),
+                last_seen=("last_seen_at", "max"),
+                last_index=("last_index", "first"),
+            )
+            .sort_values("last_seen", ascending=False)
+            .reset_index(drop=True)
+        )
+        dau_df = (
+            sess_df.groupby("session_date", as_index=False)
+            .agg(unique_users=("user_email", "nunique"), sessions=("session_id", "count"))
+            .sort_values("session_date")
+            .reset_index(drop=True)
+        )
+        return {
+            "total_unique_users": int(sess_df["user_email"].nunique()),
+            "active_sessions_today": int((sess_df["session_date"] == today_str).sum()),
+            "total_sessions": int(len(sess_df)),
+            "total_events": int(len(act_df)),
+            "users_summary": users_summary,
+            "recent_sessions": sess_df,
+            "recent_activity": act_df,
+            "daily_active_users": dau_df,
+        }
 
 
 def _lookup_live_option_ltp(contract: str, oc_chain: Optional[pd.DataFrame]) -> Optional[float]:

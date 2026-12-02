@@ -2,10 +2,12 @@
 
 import os
 import time
+import uuid
 from datetime import datetime
 from typing import Dict, Optional
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from alerts import (
@@ -26,6 +28,7 @@ from analysis.premarket import build_premarket_brief, format_premarket_telegram
 from analysis.risk_manager import compute_risk_plan, estimate_fno_charges
 from analysis.smc_blocks import analyze_smc_blocks
 from analysis.support_resistance import analyze_support_resistance
+from auth import is_google_oidc_configured, require_google_auth
 from config import INDICES
 from data.broker_adapter import get_config_value, get_providers
 from data.demo_data import generate_demo_ohlcv, generate_demo_option_chain
@@ -50,7 +53,13 @@ st.set_page_config(
 )
 
 DB = TradingStorage()
+current_user = require_google_auth()
 
+if "session_id" not in st.session_state:
+    st.session_state["session_id"] = str(uuid.uuid4())
+for _nonce_key in ("chart_nonce", "oc_nonce", "journal_nonce", "scanner_nonce", "pm_nonce", "admin_nonce"):
+    if _nonce_key not in st.session_state:
+        st.session_state[_nonce_key] = 0
 if "seen_trigger_keys" not in st.session_state:
     st.session_state["seen_trigger_keys"] = set()
 if "tg_token_input" not in st.session_state:
@@ -204,6 +213,21 @@ def _bias_color(bias: str) -> str:
 
 # --- Sidebar Controls ---
 with st.sidebar:
+    role_badge = "👑 Admin" if current_user.is_admin else "👤 Trader"
+    st.markdown(f"**{current_user.name}** ({role_badge})")
+    st.caption(f"{current_user.email} • `{current_user.provider}`")
+    if is_google_oidc_configured():
+        if st.button("🚪 Logout", width="stretch"):
+            DB.record_user_activity(
+                session_id=st.session_state["session_id"],
+                user_email=current_user.email,
+                user_name=current_user.name,
+                auth_provider=current_user.provider,
+                event_type="LOGOUT",
+                detail="User logged out",
+            )
+            st.logout()
+    st.divider()
     st.title("⚙️ Trading Setup")
     index_key = st.selectbox(
         "Indian Index",
@@ -249,8 +273,8 @@ with st.sidebar:
         "Every 3m": 180,
     }[refresh_choice]
 
-    if st.button("🔄 Refresh Now", width="stretch"):
-        st.cache_data.clear()
+    if st.button("🔄 Refresh Chart & Plan Only", width="stretch"):
+        st.session_state["chart_nonce"] += 1
 
     st.divider()
     st.subheader("🛡️ Risk & Position Sizing")
@@ -317,10 +341,40 @@ def _build_bundle(bucket: int, chosen_expiry: Optional[str]) -> Dict:
     )
 
 
-# Initial static load for header + non-auto-refreshing tabs (Tabs 2–6 stay undisturbed!)
+# Initial static load for header + non-auto-refreshing tabs (Tabs 2–8 refresh independently!)
 static_bucket = int(time.time() // 60)
 selected_expiry = st.session_state.get(f"expiry_{index_key}")
 bundle = _build_bundle(static_bucket, selected_expiry)
+
+# Record initial session login / index view in backend
+if not st.session_state.get("session_login_logged"):
+    st.session_state["session_login_logged"] = True
+    DB.record_user_activity(
+        session_id=st.session_state["session_id"],
+        user_email=current_user.email,
+        user_name=current_user.name,
+        auth_provider=current_user.provider,
+        event_type="LOGIN",
+        detail=f"Opened {index_key} ({ltf})",
+        last_index=index_key,
+        last_timeframe=ltf,
+    )
+elif (
+    st.session_state.get("last_tracked_index") != index_key
+    or st.session_state.get("last_tracked_tf") != ltf
+):
+    DB.record_user_activity(
+        session_id=st.session_state["session_id"],
+        user_email=current_user.email,
+        user_name=current_user.name,
+        auth_provider=current_user.provider,
+        event_type="INDEX_CHANGE",
+        detail=f"Switched to {index_key} ({ltf})",
+        last_index=index_key,
+        last_timeframe=ltf,
+    )
+st.session_state["last_tracked_index"] = index_key
+st.session_state["last_tracked_tf"] = ltf
 
 avail_expiries = bundle["oc_res"].available_expiries
 if avail_expiries:
@@ -345,22 +399,26 @@ else:
 cfg = INDICES[index_key]
 daily_pnl = DB.get_daily_pnl()
 
-tab1, tab2, tab3, tab4, tab5, tab7, tab6 = st.tabs(
-    [
-        "🕯️ Chart & Setup Confluence",
-        "⛓️ Option Chain, OI & PCR",
-        "🧪 Walk-Forward Backtester",
-        "📒 Trade Journal & OI History",
-        "🧭 All-Index Scanner",
-        "🌍 Pre-Market & US Futures",
-        "📘 Production, Telegram & Cloud Guide",
-    ]
-)
+tab_labels = [
+    "🕯️ Chart & Setup Confluence",
+    "⛓️ Option Chain, OI & PCR",
+    "🧪 Walk-Forward Backtester",
+    "📒 Trade Journal & OI History",
+    "🧭 All-Index Scanner",
+    "🌍 Pre-Market & US Futures",
+    "📘 Production, Auth & Cloud Guide",
+]
+if current_user.is_admin:
+    tab_labels.append("👑 Admin Insights")
+
+tabs = st.tabs(tab_labels)
+tab1, tab2, tab3, tab4, tab5, tab7, tab6 = tabs[:7]
+tab_admin = tabs[7] if current_user.is_admin else None
 
 
 def render_live_chart_tab() -> None:
-    """Only this Tab 1 block auto-refreshes on timer; Tabs 2–6 never reload unexpectedly."""
-    live_bucket = int(time.time() // max(15, refresh_seconds or 60))
+    """Only this Tab 1 block auto-refreshes on timer (Chart, Trend, Checklist & Trade Plan only)."""
+    live_bucket = int(time.time() // max(15, refresh_seconds or 60)) + int(st.session_state["chart_nonce"]) * 100000
     live_bundle = _build_bundle(live_bucket, st.session_state.get(f"expiry_{index_key}"))
 
     spot = live_bundle["spot"]
@@ -590,6 +648,16 @@ def render_live_chart_tab() -> None:
                 target_2=tp.target_2 if tp else None,
                 risk_reward=tp.risk_reward if tp else None,
             )
+            DB.record_user_activity(
+                session_id=st.session_state["session_id"],
+                user_email=current_user.email,
+                user_name=current_user.name,
+                auth_provider=current_user.provider,
+                event_type="PAPER_TRADE",
+                detail=f"Logged {opt_contract} @ {est_opt_ltp:.1f} ({risk_plan.recommended_lots} lots)",
+                last_index=index_key,
+                last_timeframe=ltf,
+            )
             st.success(f"Logged {opt_contract} @ ₹{est_opt_ltp:.1f} ({risk_plan.recommended_lots} lot(s)) to Trade Journal!")
 
     with c_right:
@@ -647,11 +715,21 @@ with tab1:
     else:
         render_live_chart_tab()
 
-# === TAB 2: Option Chain & OI ===
+# === TAB 2: Option Chain & OI (Independent Refresh) ===
 with tab2:
-    oc_res = bundle["oc_res"]
-    oc_m = bundle["oc_metrics"]
-    st.subheader(f"⛓️ {cfg.display_name} Option Chain — Expiry {oc_res.expiry} (Source: {oc_res.source})")
+    oc_hdr1, oc_hdr2 = st.columns([3.5, 1])
+    with oc_hdr2:
+        if st.button("🔄 Refresh Option Chain", width="stretch", key="refresh_oc_only"):
+            st.session_state["oc_nonce"] += 1
+    oc_bundle = (
+        _build_bundle(static_bucket + int(st.session_state["oc_nonce"]) * 100000, selected_expiry)
+        if st.session_state["oc_nonce"] > 0
+        else bundle
+    )
+    oc_res = oc_bundle["oc_res"]
+    oc_m = oc_bundle["oc_metrics"]
+    with oc_hdr1:
+        st.subheader(f"⛓️ {cfg.display_name} Option Chain — Expiry {oc_res.expiry} (Source: {oc_res.source})")
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Total PE OI", f"{oc_m.total_pe_oi:,}")
     m2.metric("Total CE OI", f"{oc_m.total_ce_oi:,}")
@@ -711,6 +789,16 @@ with tab3:
         bt_eod = st.checkbox("Square off Intraday @ 15:15 IST", value=(ltf in ("1m", "5m", "15m")), key="bt_eod")
 
     if st.button("▶️ Run Walk-Forward Backtest", type="primary"):
+        DB.record_user_activity(
+            session_id=st.session_state["session_id"],
+            user_email=current_user.email,
+            user_name=current_user.name,
+            auth_provider=current_user.provider,
+            event_type="BACKTEST_RUN",
+            detail=f"{index_key} {ltf} thr={bt_threshold} rr={bt_rr}",
+            last_index=index_key,
+            last_timeframe=ltf,
+        )
         with st.spinner("Replaying historical bars without lookahead..."):
             bt_res = run_walk_forward_backtest(
                 df=bundle["ltf_res"].df,
@@ -738,32 +826,34 @@ with tab3:
         else:
             st.warning("No trades met the threshold on this lookback window. Try lowering Entry Score Threshold or switching to 5m/15m.")
 
-# === TAB 4: Trade Journal & OI History ===
+# === TAB 4: Trade Journal & OI History (Independent Refresh) ===
 with tab4:
     j_hdr1, j_hdr2 = st.columns([3.5, 1])
     with j_hdr1:
         st.subheader(f"📒 Persistent Trade Journal (Live Mark-to-Market) — Backend: {DB.backend_name}")
     with j_hdr2:
-        if st.button("🔄 Refresh Live P&L", width="stretch", key="refresh_journal_pnl"):
-            st.cache_data.clear()
+        if st.button("🔄 Refresh Journal & P&L", width="stretch", key="refresh_journal_pnl"):
+            st.session_state["journal_nonce"] += 1
     if DB.pg_error:
         st.warning(DB.pg_error)
 
+    j_bucket = static_bucket + int(st.session_state["journal_nonce"]) * 100000
     stats = DB.get_journal_stats()
     journal_df = DB.get_journal(limit=100)
 
     # Enrich journal rows with realtime Spot, live Option LTP, F&O Charges & Unrealized P&L
-    spot_map: Dict[str, float] = {index_key: bundle["spot"]}
-    chain_map: Dict[str, pd.DataFrame] = {index_key: bundle["oc_res"].chain}
+    j_bundle = _build_bundle(j_bucket, selected_expiry) if st.session_state["journal_nonce"] > 0 else bundle
+    spot_map: Dict[str, float] = {index_key: j_bundle["spot"]}
+    chain_map: Dict[str, pd.DataFrame] = {index_key: j_bundle["oc_res"].chain}
     if not journal_df.empty:
         open_indices = set(journal_df[journal_df["status"].isin(["SIGNAL", "PAPER_OPEN"])]["index_key"].tolist())
         for idx_k in open_indices:
             if idx_k not in spot_map and idx_k in INDICES:
                 try:
-                    sub_b = _build_bundle(static_bucket, None) if idx_k == index_key else run_full_analysis(
+                    sub_b = run_full_analysis(
                         index_key=idx_k, ltf=ltf, htf=htf, data_mode=data_mode, selected_expiry=None,
                         swing_len=swing_len, fvg_atr_ratio=fvg_atr_ratio, reset_cvd_daily=reset_cvd_daily,
-                        zone_tol_pct=zone_tol_pct, cache_bucket=static_bucket,
+                        zone_tol_pct=zone_tol_pct, cache_bucket=j_bucket,
                     )
                     spot_map[idx_k] = sub_b["spot"]
                     chain_map[idx_k] = sub_b["oc_res"].chain
@@ -845,9 +935,21 @@ with tab5:
     st.caption(f"Scanning NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY & SENSEX on {ltf} (HTF: {htf})")
 
     if st.button("🚀 Run All-Index Scan", type="primary"):
+        st.session_state["scanner_nonce"] += 1
+        scan_bucket = static_bucket + int(st.session_state["scanner_nonce"]) * 100000
+        DB.record_user_activity(
+            session_id=st.session_state["session_id"],
+            user_email=current_user.email,
+            user_name=current_user.name,
+            auth_provider=current_user.provider,
+            event_type="SCAN_RUN",
+            detail=f"All-index scan ({ltf}/{htf})",
+            last_index=index_key,
+            last_timeframe=ltf,
+        )
         scan_rows = []
         progress = st.progress(0)
-        nse_ov_scan = load_nse_overview(data_mode, static_bucket)
+        nse_ov_scan = load_nse_overview(data_mode, scan_bucket)
         keys = list(INDICES.keys())
         for i, idx_k in enumerate(keys):
             res = run_full_analysis(
@@ -860,7 +962,7 @@ with tab5:
                 fvg_atr_ratio=fvg_atr_ratio,
                 reset_cvd_daily=reset_cvd_daily,
                 zone_tol_pct=zone_tol_pct,
-                cache_bucket=static_bucket,
+                cache_bucket=scan_bucket,
             )
             c = res["confluence"]
             m = res["oc_metrics"]
@@ -970,6 +1072,16 @@ with tab7:
             format_premarket_telegram(brief),
         )
         if ok:
+            DB.record_user_activity(
+                session_id=st.session_state["session_id"],
+                user_email=current_user.email,
+                user_name=current_user.name,
+                auth_provider=current_user.provider,
+                event_type="PREMARKET_TELEGRAM",
+                detail=f"Sent pre-market brief to {tg_target}",
+                last_index=index_key,
+                last_timeframe=ltf,
+            )
             st.success(f"Pre-Market Brief sent to Telegram ({tg_target})!")
         else:
             st.error(msg)
@@ -1127,9 +1239,85 @@ A **GitHub Actions workflow** (`.github/workflows/premarket_brief.yml`) is inclu
 1. Go to `https://github.com/jitheeshjames96/tradebuddy` → **Settings → Secrets and variables → Actions → New repository secret**.
 2. Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` (your numeric ID — or add your bot as Admin to a **Telegram Channel** and add `TELEGRAM_CHANNEL_ID` like `@yourchannel` or `-100xxxxxxxxxx`).
 3. Click the **Actions** tab on GitHub → **Daily Pre-Market & Overnight Futures Brief** → **Run workflow** to test immediately!
+### 🔐 Google OAuth Gate & Admin-Only Panel Setup (60 Seconds)
+To enforce **Google Sign-In for every user** and restrict **👑 Admin Insights** strictly to you:
+1. Go to **Google Cloud Console → APIs & Services → Credentials → Create OAuth Client ID (Web Application)**.
+2. Add Authorized Redirect URI:
+   - Cloud: `https://jitheeshjames96-tradebuddy-app-hx01ly.streamlit.app/oauth2callback`
+   - Local: `http://localhost:8501/oauth2callback`
+3. Paste this into **Streamlit Cloud → Manage app → Settings → Secrets**:
+```toml
+ADMIN_EMAILS = "jitheeshjames96@gmail.com"
+AUTH_REQUIRED = "true"
+
+[auth]
+redirect_uri = "https://jitheeshjames96-tradebuddy-app-hx01ly.streamlit.app/oauth2callback"
+cookie_secret = "REPLACE_WITH_LONG_RANDOM_SECRET_STRING"
+client_id = "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com"
+client_secret = "YOUR_GOOGLE_CLIENT_SECRET"
+server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
+```
         """
     )
     st.caption(
         f"Last loaded: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | "
         f"Chart Auto-Refresh: {refresh_choice} (Tab 1 only) | Storage: {DB.backend_name}"
     )
+
+# === TAB 8: Admin Insights (Strictly Visible ONLY to ADMIN_EMAILS) ===
+if tab_admin is not None:
+    with tab_admin:
+        ad_h1, ad_h2 = st.columns([3.5, 1])
+        with ad_h1:
+            st.subheader(f"👑 Admin User Insights & Session Analytics — Backend: {DB.backend_name}")
+        with ad_h2:
+            if st.button("🔄 Refresh Insights", width="stretch", key="refresh_admin_insights"):
+                st.session_state["admin_nonce"] += 1
+
+        insights = DB.get_admin_insights(limit=300)
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("Total Unique Users", insights["total_unique_users"])
+        a2.metric("Active Sessions Today", insights["active_sessions_today"])
+        a3.metric("Total Recorded Sessions", insights["total_sessions"])
+        a4.metric("Total Activity Events", insights["total_events"])
+
+        dau_df = insights["daily_active_users"]
+        if not dau_df.empty:
+            fig_dau = go.Figure()
+            fig_dau.add_trace(go.Bar(x=dau_df["session_date"], y=dau_df["unique_users"], name="Unique Users", marker_color="#26a69a"))
+            fig_dau.add_trace(go.Bar(x=dau_df["session_date"], y=dau_df["sessions"], name="Sessions", marker_color="#29b6f6"))
+            fig_dau.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="#0e1117",
+                plot_bgcolor="#0e1117",
+                barmode="group",
+                height=320,
+                title="Daily Active Users & Sessions",
+                margin=dict(l=12, r=12, t=40, b=20),
+            )
+            st.plotly_chart(fig_dau, width="stretch", theme=None)
+
+        if not insights["users_summary"].empty:
+            st.subheader("👤 Registered / Signed-In Users Summary")
+            st.dataframe(insights["users_summary"], width="stretch", hide_index=True)
+
+        c_ad1, c_ad2 = st.columns(2)
+        with c_ad1:
+            st.subheader("🕒 Recent Sessions")
+            if not insights["recent_sessions"].empty:
+                st.dataframe(insights["recent_sessions"], width="stretch", hide_index=True, height=320)
+            else:
+                st.info("No sessions recorded yet.")
+        with c_ad2:
+            st.subheader("📜 User Activity Audit Log")
+            if not insights["recent_activity"].empty:
+                st.dataframe(insights["recent_activity"], width="stretch", hide_index=True, height=320)
+                st.download_button(
+                    "⬇️ Export Activity CSV",
+                    data=insights["recent_activity"].to_csv(index=False),
+                    file_name="tradebuddy_user_activity.csv",
+                    mime="text/csv",
+                    width="stretch",
+                )
+            else:
+                st.info("No user activity events logged yet.")

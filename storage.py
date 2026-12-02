@@ -1,0 +1,455 @@
+"""Dual-backend persistent storage: Cloud PostgreSQL (Supabase/Neon via DATABASE_URL) or local SQLite."""
+
+import os
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import pandas as pd
+
+from analysis.risk_manager import estimate_fno_charges
+from config import INDICES
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "trading_data.db"
+
+
+def _resolve_database_url(override: Optional[str] = None) -> str:
+    if override is not None:
+        return override.strip()
+    env_url = os.getenv("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        import streamlit as st
+
+        if "DATABASE_URL" in st.secrets:
+            return str(st.secrets["DATABASE_URL"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+class TradingStorage:
+    """Thread-safe persistent store supporting PostgreSQL (cloud) and SQLite (local)."""
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        database_url: Optional[str] = None,
+    ) -> None:
+        self.database_url = _resolve_database_url(database_url)
+        self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self.db_path = Path(db_path or DEFAULT_DB_PATH)
+        if not self.is_postgres:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    @property
+    def backend_name(self) -> str:
+        return "PostgreSQL (Cloud Persistent)" if self.is_postgres else "SQLite (Local)"
+
+    def _connect(self) -> Any:
+        if self.is_postgres:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            return psycopg.connect(self.database_url, row_factory=dict_row)
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _ph(self, query: str) -> str:
+        """Adapt ? placeholders to %s when running on PostgreSQL."""
+        return query.replace("?", "%s") if self.is_postgres else query
+
+    def _init_schema(self) -> None:
+        id_col = "SERIAL PRIMARY KEY" if self.is_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        real_col = "DOUBLE PRECISION" if self.is_postgres else "REAL"
+        with self._connect() as conn:
+            with conn.cursor() if self.is_postgres else _DummyCtx(conn) as cur:
+                cur.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS trade_journal (
+                        id {id_col},
+                        created_at TEXT NOT NULL,
+                        trade_date TEXT NOT NULL,
+                        bar_key TEXT UNIQUE,
+                        index_key TEXT NOT NULL,
+                        timeframe TEXT NOT NULL,
+                        direction TEXT NOT NULL,
+                        bias TEXT NOT NULL,
+                        score INTEGER NOT NULL,
+                        action TEXT DEFAULT '',
+                        spot_entry {real_col} NOT NULL,
+                        entry_zone TEXT,
+                        stop_loss {real_col},
+                        target {real_col},
+                        target_2 {real_col},
+                        risk_reward {real_col},
+                        lots INTEGER DEFAULT 1,
+                        option_contract TEXT,
+                        option_entry_price {real_col} DEFAULT 0,
+                        option_exit_price {real_col} DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'SIGNAL',
+                        pnl_inr {real_col} DEFAULT 0,
+                        notes TEXT DEFAULT ''
+                    )
+                    """
+                )
+                cur.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS oi_snapshots (
+                        id {id_col},
+                        captured_at TEXT NOT NULL,
+                        trade_date TEXT NOT NULL,
+                        index_key TEXT NOT NULL,
+                        expiry TEXT NOT NULL,
+                        spot_price {real_col} NOT NULL,
+                        pcr_oi {real_col} NOT NULL,
+                        near_atm_pcr {real_col} NOT NULL,
+                        max_pain {real_col} NOT NULL,
+                        total_ce_oi BIGINT NOT NULL,
+                        total_pe_oi BIGINT NOT NULL,
+                        total_ce_chg_oi BIGINT NOT NULL,
+                        total_pe_chg_oi BIGINT NOT NULL
+                    )
+                    """
+                )
+
+                # Safe schema migration for existing databases
+                extra_cols = [
+                    ("action", "TEXT DEFAULT ''"),
+                    ("target_2", f"{real_col}"),
+                    ("risk_reward", f"{real_col}"),
+                ]
+                if self.is_postgres:
+                    for col_name, col_def in extra_cols:
+                        cur.execute(f"ALTER TABLE trade_journal ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+                else:
+                    existing_cols = {
+                        row["name"] for row in cur.execute("PRAGMA table_info(trade_journal)").fetchall()
+                    }
+                    for col_name, col_def in extra_cols:
+                        if col_name not in existing_cols:
+                            cur.execute(f"ALTER TABLE trade_journal ADD COLUMN {col_name} {col_def}")
+            conn.commit()
+
+    def record_signal(
+        self,
+        bar_key: str,
+        index_key: str,
+        timeframe: str,
+        bias: str,
+        score: int,
+        spot_entry: float,
+        entry_zone: str,
+        stop_loss: Optional[float],
+        target: Optional[float],
+        lots: int = 1,
+        option_contract: str = "",
+        option_entry_price: float = 0.0,
+        status: str = "SIGNAL",
+        notes: str = "",
+        action: str = "",
+        target_2: Optional[float] = None,
+        risk_reward: Optional[float] = None,
+    ) -> bool:
+        """Insert a signal or paper trade once per unique bar_key. Returns True if inserted."""
+        now = datetime.now()
+        direction = "BULLISH" if score >= 0 else "BEARISH"
+        act = action or ("BUY CE" if score >= 0 else "BUY PE")
+        params = (
+            now.strftime("%Y-%m-%d %H:%M:%S"),
+            now.strftime("%Y-%m-%d"),
+            bar_key,
+            index_key,
+            timeframe,
+            direction,
+            bias,
+            int(score),
+            act,
+            round(float(spot_entry), 2),
+            entry_zone,
+            round(float(stop_loss), 2) if stop_loss is not None else None,
+            round(float(target), 2) if target is not None else None,
+            round(float(target_2), 2) if target_2 is not None else None,
+            round(float(risk_reward), 2) if risk_reward is not None else None,
+            int(lots),
+            option_contract,
+            round(float(option_entry_price), 2),
+            status,
+            notes,
+        )
+        if self.is_postgres:
+            sql = """
+                INSERT INTO trade_journal (
+                    created_at, trade_date, bar_key, index_key, timeframe,
+                    direction, bias, score, action, spot_entry, entry_zone,
+                    stop_loss, target, target_2, risk_reward, lots, option_contract,
+                    option_entry_price, status, notes
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (bar_key) DO NOTHING
+            """
+        else:
+            sql = """
+                INSERT OR IGNORE INTO trade_journal (
+                    created_at, trade_date, bar_key, index_key, timeframe,
+                    direction, bias, score, action, spot_entry, entry_zone,
+                    stop_loss, target, target_2, risk_reward, lots, option_contract,
+                    option_entry_price, status, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        with self._connect() as conn:
+            cur = conn.cursor() if self.is_postgres else conn.execute(sql, params)
+            if self.is_postgres:
+                cur.execute(sql, params)
+            inserted = cur.rowcount > 0
+            conn.commit()
+            return inserted
+
+    def update_trade_outcome(
+        self,
+        trade_id: int,
+        status: str,
+        pnl_inr: float,
+        option_exit_price: float = 0.0,
+        notes: str = "",
+    ) -> None:
+        """Update status and realized/paper P&L of a journal entry."""
+        sql = self._ph(
+            """
+            UPDATE trade_journal
+            SET status = ?, pnl_inr = ?, option_exit_price = ?, notes = ?
+            WHERE id = ?
+            """
+        )
+        params = (status, round(float(pnl_inr), 2), round(float(option_exit_price), 2), notes, int(trade_id))
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, params)
+            else:
+                conn.execute(sql, params)
+            conn.commit()
+
+    def get_journal(self, limit: int = 100) -> pd.DataFrame:
+        """Return recent journal rows as DataFrame."""
+        sql = self._ph("SELECT * FROM trade_journal ORDER BY id DESC LIMIT ?")
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (int(limit),))
+                    rows = cur.fetchall()
+                return pd.DataFrame(rows)
+            return pd.read_sql_query(sql, conn, params=(int(limit),))
+
+    def get_daily_pnl(self, target_date: Optional[str] = None) -> float:
+        """Sum P&L for today (or specified YYYY-MM-DD) for daily loss guardrail."""
+        day = target_date or date.today().strftime("%Y-%m-%d")
+        sql = self._ph("SELECT COALESCE(SUM(pnl_inr), 0.0) AS total FROM trade_journal WHERE trade_date = ?")
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (day,))
+                    row = cur.fetchone()
+            else:
+                row = conn.execute(sql, (day,)).fetchone()
+            return float(row["total"]) if row else 0.0
+
+    def get_journal_stats(self) -> Dict[str, float]:
+        """Compute summary statistics over closed/resolved journal trades."""
+        df = self.get_journal(limit=500)
+        if df.empty:
+            return {"total_signals": 0, "closed_trades": 0, "win_rate": 0.0, "total_pnl": 0.0, "profit_factor": 0.0}
+
+        closed = df[df["status"].isin(["TARGET_HIT", "SL_HIT", "CLOSED"])]
+        if closed.empty:
+            return {
+                "total_signals": len(df),
+                "closed_trades": 0,
+                "win_rate": 0.0,
+                "total_pnl": 0.0,
+                "profit_factor": 0.0,
+            }
+
+        wins = closed[closed["pnl_inr"] > 0]["pnl_inr"].sum()
+        losses = abs(closed[closed["pnl_inr"] < 0]["pnl_inr"].sum())
+        win_count = int((closed["pnl_inr"] > 0).sum())
+        pf = round(float(wins / losses), 2) if losses > 0 else (99.0 if wins > 0 else 0.0)
+        return {
+            "total_signals": int(len(df)),
+            "closed_trades": int(len(closed)),
+            "win_rate": round(win_count / len(closed) * 100.0, 1),
+            "total_pnl": round(float(closed["pnl_inr"].sum()), 2),
+            "profit_factor": pf,
+        }
+
+    def save_oi_snapshot(
+        self,
+        index_key: str,
+        expiry: str,
+        spot_price: float,
+        pcr_oi: float,
+        near_atm_pcr: float,
+        max_pain: float,
+        total_ce_oi: int,
+        total_pe_oi: int,
+        total_ce_chg_oi: int,
+        total_pe_chg_oi: int,
+        min_interval_seconds: int = 120,
+    ) -> bool:
+        """Persist an intraday OI/PCR snapshot if enough time elapsed since last snapshot."""
+        now = datetime.now()
+        check_sql = self._ph(
+            """
+            SELECT captured_at FROM oi_snapshots
+            WHERE index_key = ? AND expiry = ?
+            ORDER BY id DESC LIMIT 1
+            """
+        )
+        ins_sql = self._ph(
+            """
+            INSERT INTO oi_snapshots (
+                captured_at, trade_date, index_key, expiry, spot_price,
+                pcr_oi, near_atm_pcr, max_pain,
+                total_ce_oi, total_pe_oi, total_ce_chg_oi, total_pe_chg_oi
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+        ins_params = (
+            now.strftime("%Y-%m-%d %H:%M:%S"),
+            now.strftime("%Y-%m-%d"),
+            index_key,
+            expiry,
+            round(float(spot_price), 2),
+            round(float(pcr_oi), 2),
+            round(float(near_atm_pcr), 2),
+            round(float(max_pain), 2),
+            int(total_ce_oi),
+            int(total_pe_oi),
+            int(total_ce_chg_oi),
+            int(total_pe_chg_oi),
+        )
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(check_sql, (index_key, expiry))
+                    last = cur.fetchone()
+                    if last is not None:
+                        last_dt = datetime.strptime(last["captured_at"], "%Y-%m-%d %H:%M:%S")
+                        if (now - last_dt).total_seconds() < min_interval_seconds:
+                            return False
+                    cur.execute(ins_sql, ins_params)
+            else:
+                last = conn.execute(check_sql, (index_key, expiry)).fetchone()
+                if last is not None:
+                    last_dt = datetime.strptime(last["captured_at"], "%Y-%m-%d %H:%M:%S")
+                    if (now - last_dt).total_seconds() < min_interval_seconds:
+                        return False
+                conn.execute(ins_sql, ins_params)
+            conn.commit()
+            return True
+
+    def get_oi_history(self, index_key: str, limit: int = 200) -> pd.DataFrame:
+        """Return historical saved OI/PCR snapshots for an index."""
+        sql = self._ph(
+            """
+            SELECT * FROM oi_snapshots
+            WHERE index_key = ?
+            ORDER BY id DESC LIMIT ?
+            """
+        )
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql, (index_key, int(limit)))
+                    rows = cur.fetchall()
+                df = pd.DataFrame(rows)
+            else:
+                df = pd.read_sql_query(sql, conn, params=(index_key, int(limit)))
+        if not df.empty:
+            df = df.iloc[::-1].reset_index(drop=True)
+        return df
+
+
+def _lookup_live_option_ltp(contract: str, oc_chain: Optional[pd.DataFrame]) -> Optional[float]:
+    """Parse contract like 'NIFTY 25550 PE' and return current LTP from option chain."""
+    if not contract or oc_chain is None or oc_chain.empty:
+        return None
+    parts = contract.strip().split()
+    if len(parts) < 3:
+        return None
+    try:
+        strike = float(parts[1])
+        opt_type = parts[2].upper()
+    except ValueError:
+        return None
+
+    matched = oc_chain[oc_chain["strike"] == strike]
+    if matched.empty:
+        return None
+    col = "ce_ltp" if opt_type == "CE" else "pe_ltp" if opt_type == "PE" else ""
+    if not col or col not in matched.columns:
+        return None
+    val = float(matched.iloc[0][col] or 0.0)
+    return val if val > 0 else None
+
+
+def enrich_journal_with_live_prices(
+    journal_df: pd.DataFrame,
+    spot_map: Dict[str, float],
+    chain_map: Dict[str, pd.DataFrame],
+) -> pd.DataFrame:
+    """Attach live Spot, live Option LTP, Charges, and Unrealized/Realized Net P&L to journal rows."""
+    if journal_df.empty:
+        return journal_df
+
+    df = journal_df.copy()
+    live_spots = []
+    live_ltps = []
+    charges_list = []
+    live_pnls = []
+
+    for _, row in df.iterrows():
+        idx_k = str(row.get("index_key", ""))
+        status = str(row.get("status", ""))
+        lots = int(row.get("lots") or 1)
+        qty = lots * INDICES[idx_k].lot_size if idx_k in INDICES else lots
+        entry_px = float(row.get("option_entry_price") or 0.0)
+        exit_px = float(row.get("option_exit_price") or 0.0)
+        cur_spot = spot_map.get(idx_k)
+        live_spots.append(round(cur_spot, 2) if cur_spot is not None else None)
+
+        live_ltp = _lookup_live_option_ltp(str(row.get("option_contract", "")), chain_map.get(idx_k))
+        if status in ("SIGNAL", "PAPER_OPEN"):
+            mark_px = live_ltp if live_ltp is not None else entry_px
+            chg = estimate_fno_charges(entry_px, mark_px, qty) if entry_px > 0 else 0.0
+            unrealized = ((mark_px - entry_px) * qty - chg) if (entry_px > 0 and live_ltp is not None) else 0.0
+            live_ltps.append(round(live_ltp, 2) if live_ltp is not None else None)
+            charges_list.append(round(chg, 2))
+            live_pnls.append(round(unrealized, 2))
+        else:
+            chg = estimate_fno_charges(entry_px, exit_px, qty) if (entry_px > 0 and exit_px > 0) else 0.0
+            live_ltps.append(round(live_ltp, 2) if live_ltp is not None else None)
+            charges_list.append(round(chg, 2))
+            live_pnls.append(round(float(row.get("pnl_inr") or 0.0), 2))
+
+    df["live_spot"] = live_spots
+    df["live_opt_ltp"] = live_ltps
+    df["est_charges"] = charges_list
+    df["live_net_pnl"] = live_pnls
+    return df
+
+
+class _DummyCtx:
+    """Compatibility wrapper so SQLite connection works inside `with conn.cursor() ...` style."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None

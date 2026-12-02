@@ -1,0 +1,1039 @@
+"""Production-Ready Indian Indices Options Command Center (SMC + OI + CVD + Backtester + Journal)."""
+
+import os
+import time
+from datetime import datetime
+from typing import Dict, Optional
+
+import pandas as pd
+import streamlit as st
+
+from alerts import (
+    detect_telegram_chat_id,
+    dispatch_notifications,
+    evaluate_trigger,
+    format_telegram_alert,
+    save_env_values,
+    send_telegram_message,
+)
+from analysis.backtester import run_walk_forward_backtest
+from analysis.confluence import evaluate_confluence
+from analysis.cvd import compute_cvd
+from analysis.market_structure import analyze_market_structure
+from analysis.movers import fetch_index_movers
+from analysis.option_chain import analyze_option_chain
+from analysis.risk_manager import compute_risk_plan, estimate_fno_charges
+from analysis.smc_blocks import analyze_smc_blocks
+from analysis.support_resistance import analyze_support_resistance
+from config import INDICES
+from data.broker_adapter import get_providers
+from data.demo_data import generate_demo_ohlcv, generate_demo_option_chain
+from data.nse_market_data import NSEMarketClient, NSEMarketOverview
+from data.nse_option_chain import NSEOptionChainProvider
+from data.yahoo_provider import YahooMarketDataProvider
+from storage import TradingStorage, enrich_journal_with_live_prices
+from ui.charts import (
+    PLOTLY_CHART_CONFIG,
+    create_chg_oi_chart,
+    create_equity_chart,
+    create_master_chart,
+    create_oi_chart,
+    create_oi_history_chart,
+)
+
+st.set_page_config(
+    page_title="Indian Indices Options Setup | Production Suite",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+DB = TradingStorage()
+
+if "seen_trigger_keys" not in st.session_state:
+    st.session_state["seen_trigger_keys"] = set()
+if "tg_token_input" not in st.session_state:
+    st.session_state["tg_token_input"] = os.getenv("TELEGRAM_BOT_TOKEN", "")
+if "tg_pending_chat_id" in st.session_state:
+    st.session_state["tg_chat_input"] = st.session_state.pop("tg_pending_chat_id")
+elif "tg_chat_input" not in st.session_state:
+    st.session_state["tg_chat_input"] = os.getenv("TELEGRAM_CHAT_ID", "")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_market_bundle(
+    index_key: str,
+    ltf: str,
+    htf: str,
+    data_mode: str,
+    selected_expiry: Optional[str],
+    cache_bucket: int,
+):
+    """Fetch LTF OHLCV, HTF OHLCV, Daily OHLCV, and Option Chain for selected provider."""
+    _ = cache_bucket
+    if data_mode == "Demo / Offline":
+        ltf_res = generate_demo_ohlcv(index_key, timeframe=ltf)
+        htf_res = generate_demo_ohlcv(index_key, timeframe=htf)
+        daily_res = generate_demo_ohlcv(index_key, timeframe="1d")
+        spot = float(ltf_res.df["close"].iloc[-1])
+        oc_res = generate_demo_option_chain(index_key, spot_price=spot, expiry=selected_expiry)
+        return ltf_res, htf_res, daily_res, oc_res
+
+    if data_mode in ("Broker API (DhanHQ)", "Broker API (Zerodha Kite)"):
+        broker_key = "dhan" if "Dhan" in data_mode else "kite"
+        try:
+            mkt, oc_prov = get_providers(mode=broker_key, allow_demo_fallback=True)
+            ltf_res = mkt.fetch_ohlcv(index_key, timeframe=ltf)
+            htf_res = mkt.fetch_ohlcv(index_key, timeframe=htf)
+            daily_res = ltf_res if ltf == "1d" else mkt.fetch_ohlcv(index_key, timeframe="1d")
+            spot = float(ltf_res.df["close"].iloc[-1]) if not ltf_res.df.empty else INDICES[index_key].default_spot
+            oc_res = oc_prov.fetch_option_chain(index_key, expiry=selected_expiry, spot_override=spot)
+            return ltf_res, htf_res, daily_res, oc_res
+        except Exception as exc:
+            mkt = YahooMarketDataProvider(allow_demo_fallback=True)
+            oc_prov = NSEOptionChainProvider(allow_demo_fallback=True)
+            ltf_res = mkt.fetch_ohlcv(index_key, timeframe=ltf)
+            htf_res = mkt.fetch_ohlcv(index_key, timeframe=htf)
+            daily_res = ltf_res if ltf == "1d" else mkt.fetch_ohlcv(index_key, timeframe="1d")
+            spot = float(ltf_res.df["close"].iloc[-1]) if not ltf_res.df.empty else INDICES[index_key].default_spot
+            oc_res = oc_prov.fetch_option_chain(index_key, expiry=selected_expiry, spot_override=spot)
+            ltf_res.note = f"Broker API fallback ({exc}); using public feed."
+            return ltf_res, htf_res, daily_res, oc_res
+
+    mkt = YahooMarketDataProvider(allow_demo_fallback=True)
+    oc_prov = NSEOptionChainProvider(allow_demo_fallback=True)
+
+    ltf_res = mkt.fetch_ohlcv(index_key, timeframe=ltf)
+    htf_res = mkt.fetch_ohlcv(index_key, timeframe=htf)
+    daily_res = ltf_res if ltf == "1d" else mkt.fetch_ohlcv(index_key, timeframe="1d")
+
+    spot = float(ltf_res.df["close"].iloc[-1]) if not ltf_res.df.empty else INDICES[index_key].default_spot
+    oc_res = oc_prov.fetch_option_chain(index_key, expiry=selected_expiry, spot_override=spot)
+    return ltf_res, htf_res, daily_res, oc_res
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_nse_overview(data_mode: str, cache_bucket: int) -> Optional[NSEMarketOverview]:
+    """Fetch official NSE /api/allIndices snapshot (Spot, Breadth, India VIX)."""
+    _ = cache_bucket
+    if data_mode == "Demo / Offline":
+        return None
+    try:
+        return NSEMarketClient().fetch_market_overview()
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def load_nse_oi_spurts(data_mode: str, cache_bucket: int) -> pd.DataFrame:
+    """Fetch official NSE F&O Open Interest spurts."""
+    _ = cache_bucket
+    if data_mode == "Demo / Offline":
+        return pd.DataFrame()
+    try:
+        return NSEMarketClient().fetch_oi_spurts(limit=15)
+    except Exception:
+        return pd.DataFrame()
+
+
+def run_full_analysis(
+    index_key: str,
+    ltf: str,
+    htf: str,
+    data_mode: str,
+    selected_expiry: Optional[str],
+    swing_len: int,
+    fvg_atr_ratio: float,
+    reset_cvd_daily: bool,
+    zone_tol_pct: float,
+    cache_bucket: int = 0,
+) -> Dict:
+    """Run all technical, ICT/SMC, CVD, and Option Chain engines for one index."""
+    ltf_res, htf_res, daily_res, oc_res = load_market_bundle(
+        index_key, ltf, htf, data_mode, selected_expiry, cache_bucket
+    )
+    df = ltf_res.df
+    spot = float(df["close"].iloc[-1]) if not df.empty else oc_res.spot_price
+
+    ltf_struct = analyze_market_structure(df, left=swing_len, right=swing_len)
+    htf_struct = analyze_market_structure(htf_res.df, left=swing_len, right=swing_len)
+    sr = analyze_support_resistance(df, swings=ltf_struct.swings, daily_df=daily_res.df)
+    smc = analyze_smc_blocks(
+        df,
+        structure_events=ltf_struct.events,
+        min_fvg_atr_ratio=fvg_atr_ratio,
+    )
+    cvd = compute_cvd(df, reset_daily=reset_cvd_daily)
+    oc_metrics = analyze_option_chain(oc_res)
+    confluence = evaluate_confluence(
+        spot=spot,
+        ltf_structure=ltf_struct,
+        htf_structure=htf_struct,
+        sr=sr,
+        smc=smc,
+        cvd=cvd,
+        oc_metrics=oc_metrics,
+        zone_tolerance_pct=zone_tol_pct,
+        index_key=index_key,
+    )
+
+    return {
+        "ltf_res": ltf_res,
+        "htf_res": htf_res,
+        "daily_res": daily_res,
+        "oc_res": oc_res,
+        "spot": spot,
+        "ltf_struct": ltf_struct,
+        "htf_struct": htf_struct,
+        "sr": sr,
+        "smc": smc,
+        "cvd": cvd,
+        "oc_metrics": oc_metrics,
+        "confluence": confluence,
+    }
+
+
+def _bias_color(bias: str) -> str:
+    if "BULLISH" in bias:
+        return "🟢"
+    if "BEARISH" in bias:
+        return "🔴"
+    return "🟡"
+
+
+# --- Sidebar Controls ---
+with st.sidebar:
+    st.title("⚙️ Trading Setup")
+    index_key = st.selectbox(
+        "Indian Index",
+        options=list(INDICES.keys()),
+        format_func=lambda k: f"{k} — {INDICES[k].display_name}",
+    )
+    col_tf1, col_tf2 = st.columns(2)
+    with col_tf1:
+        ltf = st.selectbox("Execution TF", options=["1m", "5m", "15m", "1h", "1d"], index=1)
+    with col_tf2:
+        htf = st.selectbox("HTF Bias TF", options=["5m", "15m", "1h", "1d"], index=2)
+
+    window_mode = st.selectbox(
+        "Chart Zoom Window",
+        options=["Last 120 Bars", "Today Only", "Last 2 Sessions", "Last 5 Sessions", "All Loaded Bars"],
+        index=0 if ltf == "1m" else 2,
+        help="Focus on recent candles/sessions so candles stay large and clear with zero overnight gaps.",
+    )
+
+    data_mode = st.selectbox(
+        "Data Feed Mode",
+        options=[
+            "Live Public (NSE + Yahoo)",
+            "Broker API (DhanHQ)",
+            "Broker API (Zerodha Kite)",
+            "Demo / Offline",
+        ],
+        index=0,
+        help="Public mode uses NSE v3 + Yahoo Finance. Switch to DhanHQ/Kite after setting keys in .env or Streamlit secrets.",
+    )
+
+    refresh_choice = st.selectbox(
+        "Chart Auto-Refresh",
+        options=["Off (Manual)", "Every 15s", "Every 30s", "Every 60s", "Every 3m"],
+        index=2,
+        help="Refreshes ONLY the Chart & Setup tab automatically; other tabs stay undisturbed.",
+    )
+    refresh_seconds = {
+        "Off (Manual)": None,
+        "Every 15s": 15,
+        "Every 30s": 30,
+        "Every 60s": 60,
+        "Every 3m": 180,
+    }[refresh_choice]
+
+    if st.button("🔄 Refresh Now", width="stretch"):
+        st.cache_data.clear()
+
+    st.divider()
+    st.subheader("🛡️ Risk & Position Sizing")
+    capital_inr = st.number_input("Trading Capital (₹)", min_value=10000, max_value=50000000, value=100000, step=10000)
+    c_r1, c_r2 = st.columns(2)
+    with c_r1:
+        risk_pct = st.number_input("Risk / Trade (%)", min_value=0.25, max_value=5.0, value=1.0, step=0.25)
+    with c_r2:
+        daily_max_loss_pct = st.number_input("Max Daily Loss (%)", min_value=1.0, max_value=10.0, value=3.0, step=0.5)
+
+    st.divider()
+    st.subheader("🚨 Auto-Trigger Alerts")
+    trigger_threshold = st.slider(
+        "Min Confluence Score to Trigger (±)",
+        min_value=20,
+        max_value=80,
+        value=45,
+        step=5,
+    )
+    enable_macos_notify = st.checkbox("macOS Desktop Notification", value=True)
+    enable_sound = st.checkbox("Alert Sound Chime", value=False)
+    tg_configured = bool(
+        st.session_state.get("tg_token_input", "").strip()
+        and st.session_state.get("tg_chat_input", "").strip().lstrip("-").isdigit()
+    )
+    enable_telegram = st.checkbox(
+        "Telegram Alert (.env / secrets)",
+        value=tg_configured,
+        help="Automatically enabled once your Bot Token and numeric Chat ID are linked.",
+    )
+
+    st.divider()
+    st.subheader("SMC & Indicator Tuning")
+    swing_len = st.slider("Swing Pivot Lookback (bars)", min_value=2, max_value=6, value=3)
+    fvg_atr_ratio = st.slider("Min FVG Size (ATR ratio)", min_value=0.05, max_value=0.60, value=0.15, step=0.05)
+    zone_tol_pct = st.slider("Zone Confluence Tolerance (%)", min_value=0.05, max_value=0.50, value=0.15, step=0.05)
+    reset_cvd_daily = st.checkbox("Reset CVD Each Trading Day (09:15 IST)", value=True)
+
+    st.divider()
+    st.subheader("Chart Overlays")
+    show_options = {
+        "swings": st.checkbox("Swing Highs / Lows (HH/HL/LH/LL)", value=True),
+        "structure_events": st.checkbox("BOS & CHoCH Breaks", value=True),
+        "fvg": st.checkbox("Fair Value Gaps (FVG / IFVG)", value=True),
+        "order_blocks": st.checkbox("Order Blocks (OB)", value=True),
+        "breaker_blocks": st.checkbox("Breaker Blocks (BB)", value=True),
+        "sr_levels": st.checkbox("Key S/R (PDH/PDL/PWH/PWL/ORB)", value=True),
+        "oi_walls": st.checkbox("Option Chain OI Walls", value=True),
+    }
+
+
+def _build_bundle(bucket: int, chosen_expiry: Optional[str]) -> Dict:
+    return run_full_analysis(
+        index_key=index_key,
+        ltf=ltf,
+        htf=htf,
+        data_mode=data_mode,
+        selected_expiry=chosen_expiry,
+        swing_len=swing_len,
+        fvg_atr_ratio=fvg_atr_ratio,
+        reset_cvd_daily=reset_cvd_daily,
+        zone_tol_pct=zone_tol_pct,
+        cache_bucket=bucket,
+    )
+
+
+# Initial static load for header + non-auto-refreshing tabs (Tabs 2–6 stay undisturbed!)
+static_bucket = int(time.time() // 60)
+selected_expiry = st.session_state.get(f"expiry_{index_key}")
+bundle = _build_bundle(static_bucket, selected_expiry)
+
+avail_expiries = bundle["oc_res"].available_expiries
+if avail_expiries:
+    col_top1, col_top2 = st.columns([3.5, 1.2])
+    with col_top1:
+        st.markdown(f"## 📊 {INDICES[index_key].display_name} ({index_key}) — Production Options Setup")
+    with col_top2:
+        chosen_exp = st.selectbox(
+            "Option Expiry",
+            options=avail_expiries,
+            index=avail_expiries.index(bundle["oc_res"].expiry)
+            if bundle["oc_res"].expiry in avail_expiries
+            else 0,
+        )
+        if chosen_exp != selected_expiry:
+            st.session_state[f"expiry_{index_key}"] = chosen_exp
+            selected_expiry = chosen_exp
+            bundle = _build_bundle(static_bucket, chosen_exp)
+else:
+    st.markdown(f"## 📊 {INDICES[index_key].display_name} ({index_key}) — Production Options Setup")
+
+cfg = INDICES[index_key]
+daily_pnl = DB.get_daily_pnl()
+
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    [
+        "🕯️ Chart & Setup Confluence",
+        "⛓️ Option Chain, OI & PCR",
+        "🧪 Walk-Forward Backtester",
+        "📒 Trade Journal & OI History",
+        "🧭 All-Index Scanner",
+        "📘 Production, Telegram & Cloud Guide",
+    ]
+)
+
+
+def render_live_chart_tab() -> None:
+    """Only this Tab 1 block auto-refreshes on timer; Tabs 2–6 never reload unexpectedly."""
+    live_bucket = int(time.time() // max(15, refresh_seconds or 60))
+    live_bundle = _build_bundle(live_bucket, st.session_state.get(f"expiry_{index_key}"))
+
+    spot = live_bundle["spot"]
+    ltf_struct = live_bundle["ltf_struct"]
+    htf_struct = live_bundle["htf_struct"]
+    sr = live_bundle["sr"]
+    smc = live_bundle["smc"]
+    cvd = live_bundle["cvd"]
+    oc_res = live_bundle["oc_res"]
+    oc_m = live_bundle["oc_metrics"]
+    conf = live_bundle["confluence"]
+
+    # Persist live OI snapshot every ~2 minutes for historical PCR tracking
+    if oc_res.source in ("nse_live", "dhan_v2"):
+        DB.save_oi_snapshot(
+            index_key=index_key,
+            expiry=oc_res.expiry,
+            spot_price=spot,
+            pcr_oi=oc_m.pcr_oi,
+            near_atm_pcr=oc_m.near_atm_pcr_oi,
+            max_pain=oc_m.max_pain,
+            total_ce_oi=oc_m.total_ce_oi,
+            total_pe_oi=oc_m.total_pe_oi,
+            total_ce_chg_oi=oc_m.total_ce_chg_oi,
+            total_pe_chg_oi=oc_m.total_pe_chg_oi,
+        )
+
+    atm_rows = oc_res.chain[oc_res.chain["strike"] == oc_m.atm_strike]
+    est_opt_ltp = 120.0
+    if not atm_rows.empty:
+        row = atm_rows.iloc[0]
+        est_opt_ltp = float(row["pe_ltp"] if conf.score < 0 else row["ce_ltp"]) or 120.0
+
+    cur_daily_pnl = DB.get_daily_pnl()
+    risk_plan = compute_risk_plan(
+        index_key=index_key,
+        capital_inr=float(capital_inr),
+        risk_per_trade_pct=float(risk_pct),
+        daily_max_loss_pct=float(daily_max_loss_pct),
+        daily_pnl_inr=cur_daily_pnl,
+        spot=spot,
+        invalidation_level=conf.invalidation_level,
+        option_ltp=est_opt_ltp,
+    )
+
+    if risk_plan.trading_halted:
+        st.error(f"🛑 **DAILY RISK GUARDRAIL:** {risk_plan.halt_reason}")
+
+    latest_bar_ts = str(live_bundle["ltf_res"].df.index[-1]) if not live_bundle["ltf_res"].df.empty else "na"
+    alert = evaluate_trigger(
+        index_key=index_key,
+        timeframe=ltf,
+        spot=spot,
+        bar_timestamp=latest_bar_ts,
+        confluence=conf,
+        threshold=trigger_threshold,
+        lots=risk_plan.recommended_lots,
+    )
+    opt_contract = conf.trade_plan.contract if conf.trade_plan else f"{index_key} {oc_m.atm_strike:.0f} {'CE' if conf.score >= 0 else 'PE'}"
+    if alert is not None:
+        inserted = DB.record_signal(
+            bar_key=alert.bar_key,
+            index_key=alert.index_key,
+            timeframe=alert.timeframe,
+            bias=alert.bias,
+            score=alert.score,
+            spot_entry=alert.spot,
+            entry_zone=alert.entry_zone,
+            stop_loss=alert.invalidation,
+            target=alert.target,
+            lots=risk_plan.recommended_lots,
+            option_contract=opt_contract,
+            option_entry_price=est_opt_ltp,
+            status="SIGNAL",
+            action=alert.action,
+            target_2=alert.target_2,
+            risk_reward=alert.risk_reward,
+        )
+        if inserted and alert.bar_key not in st.session_state["seen_trigger_keys"]:
+            st.session_state["seen_trigger_keys"].add(alert.bar_key)
+            dispatch_notifications(
+                alert,
+                enable_macos_notify=enable_macos_notify,
+                enable_sound=enable_sound,
+                enable_telegram=enable_telegram,
+                telegram_token=st.session_state.get("tg_token_input", ""),
+                telegram_chat_id=st.session_state.get("tg_chat_input", ""),
+            )
+
+        banner_msg = (
+            f"🚨 **SETUP TRIGGERED ({alert.bias}, Score {alert.score:+d})** — "
+            f"{alert.index_key} {alert.timeframe} @ {alert.spot:.2f} | "
+            f"Entry Zone: `{alert.entry_zone}` | SL Ref: `{alert.invalidation or 'N/A'}` | "
+            f"Target: `{alert.target or 'N/A'}` | Suggested: `{risk_plan.recommended_lots} lot(s) {opt_contract}`"
+        )
+        if alert.score > 0:
+            st.success(banner_msg)
+        else:
+            st.error(banner_msg)
+    elif abs(conf.score) >= trigger_threshold and conf.trigger_status_note:
+        st.warning(
+            f"⏳ **BIAS {conf.bias} (Score {conf.score:+d}) — NOT TRIGGERED YET:** {conf.trigger_status_note}"
+        )
+
+    notices = [n for n in (live_bundle["ltf_res"].note, oc_res.note, cvd.divergence_note) if n]
+    if notices:
+        st.info(" | ".join(notices))
+
+    # Live KPI Strip (with India VIX & NSE Breadth)
+    nse_ov = load_nse_overview(data_mode, live_bucket)
+    nse_snap = nse_ov.indices.get(index_key) if nse_ov else None
+    k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
+    display_spot = nse_snap.last if (nse_snap and nse_snap.last > 0) else (oc_res.spot_price if oc_res.source == "nse_live" else spot)
+    spot_delta = f"{nse_snap.pct_change:+.2f}% | ATM {oc_m.atm_strike:.0f}" if nse_snap else f"ATM {oc_m.atm_strike:.0f}"
+    k1.metric("Spot Price", f"{display_spot:,.2f}", spot_delta)
+    k2.metric(
+        "Confluence Bias",
+        f"{_bias_color(conf.bias)} {conf.bias}",
+        f"Score: {conf.score:+d} / 100",
+    )
+    k3.metric(
+        f"Structure ({ltf} / {htf})",
+        f"{ltf_struct.trend}",
+        f"HTF: {htf_struct.trend}",
+    )
+    k4.metric(
+        "PCR (OI / Near-ATM)",
+        f"{oc_m.pcr_oi:.2f}",
+        f"Near-ATM: {oc_m.near_atm_pcr_oi:.2f}",
+    )
+    k5.metric(
+        "Max Pain / Straddle",
+        f"{oc_m.max_pain:.0f}",
+        f"Straddle: ₹{oc_m.atm_straddle_price:.1f}",
+    )
+    k6.metric(
+        "CVD Flow",
+        f"{cvd.cvd_trend}",
+        f"{cvd.divergence if cvd.divergence != 'NONE' else live_bundle['ltf_res'].volume_source}",
+    )
+    vix_val = f"{nse_ov.india_vix:.2f}" if (nse_ov and nse_ov.india_vix is not None) else "N/A"
+    vix_delta = (
+        f"{nse_ov.india_vix_chg_pct:+.2f}% | {nse_snap.advances}A/{nse_snap.declines}D"
+        if (nse_ov and nse_ov.india_vix_chg_pct is not None and nse_snap)
+        else (f"{nse_snap.advances}A/{nse_snap.declines}D" if nse_snap else "NSE Live")
+    )
+    k7.metric("India VIX / Breadth", vix_val, vix_delta)
+
+    if conf.plain_english:
+        with st.expander("🗣️ Plain-English Market Read (Simple Summary)", expanded=True):
+            pe1, pe2 = st.columns(2)
+            with pe1:
+                st.markdown(f"**📈 Chart Structure & Zones:** {conf.plain_english.get('Chart Structure & Zones', '')}")
+                st.markdown(f"**📊 CVD & Bar Delta:** {conf.plain_english.get('CVD & Bar Delta', '')}")
+            with pe2:
+                st.markdown(f"**⛓️ Option Chain & PCR:** {conf.plain_english.get('Option Chain & PCR', '')}")
+                st.markdown(f"**🎯 Simple Gameplan:** {conf.plain_english.get('Simple Gameplan', '')}")
+
+    refresh_badge = f"Auto-refresh: {refresh_choice} (this tab only) • Updated {datetime.now().strftime('%H:%M:%S')}"
+    st.caption(
+        f"💡 {refresh_badge} | Drag to pan • Scroll to zoom • Top-right toolbar: Draw lines/boxes & Eraser"
+    )
+    fig_master = create_master_chart(
+        df=live_bundle["ltf_res"].df,
+        title=f"{cfg.display_name} ({ltf}) — {window_mode} | Structure, FVG, OB, Breaker, S/R & OI Walls",
+        structure=ltf_struct,
+        sr=sr,
+        smc=smc,
+        cvd=cvd,
+        oc_metrics=oc_m,
+        show_options=show_options,
+        window_mode=window_mode,
+    )
+    st.plotly_chart(fig_master, width="stretch", theme=None, config=PLOTLY_CHART_CONFIG)
+
+    c_left, c_right = st.columns([1.2, 1])
+
+    with c_left:
+        st.subheader("✅ Setup Confluence Checklist")
+        chk_df = pd.DataFrame(
+            [
+                {
+                    "Factor": item.factor,
+                    "Signal": f"{_bias_color(item.signal)} {item.signal}",
+                    "Score": f"{item.points:+d}",
+                    "Details": item.detail,
+                }
+                for item in conf.checklist
+            ]
+        )
+        st.dataframe(chk_df, width="stretch", hide_index=True)
+
+        st.subheader("🎯 Precise Trade Plan & Risk Sizing")
+        tp = conf.trade_plan
+        st.markdown(conf.option_plan)
+        p1, p2, p3, p4, p5 = st.columns(5)
+        p1.metric("Action", tp.action if tp else "NO TRADE", tp.contract if tp else "")
+        p2.metric("Entry Zone", conf.key_entry_zone)
+        p3.metric("Hard Spot SL", f"{conf.invalidation_level:.2f}" if conf.invalidation_level else "N/A")
+        p4.metric("Target 1", f"{conf.target_level:.2f}" if conf.target_level else "N/A", f"R:R 1:{tp.risk_reward:.2f}" if tp and tp.risk_reward else "")
+        p5.metric("Target 2", f"{tp.target_2:.2f}" if tp and tp.target_2 else "N/A")
+
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Suggested Lots", f"{risk_plan.recommended_lots} ({risk_plan.quantity} qty)")
+        r2.metric("Est. Option SL", f"~{risk_plan.est_option_sl_points:.1f} pts")
+        r3.metric("Max Risk / Trade", f"₹{risk_plan.max_risk_inr:,.0f}")
+        r4.metric("Est. Charges (RT)", f"₹{risk_plan.est_roundtrip_charges_inr:,.0f}")
+
+        if st.button("📝 Log Current Setup as Paper Trade", width="stretch"):
+            manual_key = f"MANUAL|{index_key}|{ltf}|{datetime.now().strftime('%Y%m%d%H%M%S')}"
+            DB.record_signal(
+                bar_key=manual_key,
+                index_key=index_key,
+                timeframe=ltf,
+                bias=conf.bias,
+                score=conf.score,
+                spot_entry=spot,
+                entry_zone=conf.key_entry_zone,
+                stop_loss=conf.invalidation_level,
+                target=conf.target_level,
+                lots=risk_plan.recommended_lots,
+                option_contract=opt_contract,
+                option_entry_price=est_opt_ltp,
+                status="PAPER_OPEN",
+                notes="Logged manually from dashboard",
+                action=tp.action if tp else "",
+                target_2=tp.target_2 if tp else None,
+                risk_reward=tp.risk_reward if tp else None,
+            )
+            st.success(f"Logged {opt_contract} @ ₹{est_opt_ltp:.1f} ({risk_plan.recommended_lots} lot(s)) to Trade Journal!")
+
+    with c_right:
+        st.subheader("🧱 Active ICT / SMC Zones & Key S/R")
+        smc_rows = []
+        for bb in smc.active_breaker_blocks[-4:]:
+            smc_rows.append(
+                {
+                    "Type": f"{bb.direction} Breaker",
+                    "Zone": f"{bb.bottom:.1f} – {bb.top:.1f}",
+                    "Mid / CE": f"{bb.midpoint:.1f}",
+                    "Status": bb.status,
+                }
+            )
+        for ob in smc.active_order_blocks[-5:]:
+            smc_rows.append(
+                {
+                    "Type": f"{ob.direction} OB ({ob.reason})",
+                    "Zone": f"{ob.bottom:.1f} – {ob.top:.1f}",
+                    "Mid / CE": f"{ob.midpoint:.1f}",
+                    "Status": ob.status,
+                }
+            )
+        for fvg in smc.active_fvgs[-5:]:
+            smc_rows.append(
+                {
+                    "Type": f"{fvg.direction} FVG",
+                    "Zone": f"{fvg.bottom:.1f} – {fvg.top:.1f}",
+                    "Mid / CE": f"{fvg.ce:.1f}",
+                    "Status": fvg.status,
+                }
+            )
+        if smc_rows:
+            st.dataframe(pd.DataFrame(smc_rows), width="stretch", hide_index=True)
+        else:
+            st.info("No active unmitigated FVG / OB / Breaker zones in the current lookback.")
+
+        st.markdown("**Key Support & Resistance Levels**")
+        sr_rows = [
+            {
+                "Level": lv.name,
+                "Price": round(lv.price, 2),
+                "Role": lv.kind,
+                "Distance": f"{lv.price - spot:+.1f} ({(lv.price - spot)/spot*100:+.2f}%)",
+            }
+            for lv in sr.levels
+        ]
+        st.dataframe(pd.DataFrame(sr_rows), width="stretch", hide_index=True, height=230)
+
+
+# === TAB 1: Live Chart & Setup Confluence (ONLY this tab auto-refreshes!) ===
+with tab1:
+    if refresh_seconds is not None:
+        st.fragment(run_every=refresh_seconds)(render_live_chart_tab)()
+    else:
+        render_live_chart_tab()
+
+# === TAB 2: Option Chain & OI ===
+with tab2:
+    oc_res = bundle["oc_res"]
+    oc_m = bundle["oc_metrics"]
+    st.subheader(f"⛓️ {cfg.display_name} Option Chain — Expiry {oc_res.expiry} (Source: {oc_res.source})")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Total PE OI", f"{oc_m.total_pe_oi:,}")
+    m2.metric("Total CE OI", f"{oc_m.total_ce_oi:,}")
+    m3.metric("PE Chg OI", f"{oc_m.total_pe_chg_oi:+,}")
+    m4.metric("CE Chg OI", f"{oc_m.total_ce_chg_oi:+,}")
+    m5.metric("ATM IV Skew (PE - CE)", f"{oc_m.iv_skew:+.2f}%", f"CE {oc_m.ce_iv_atm:.1f}% / PE {oc_m.pe_iv_atm:.1f}%")
+
+    w1, w2 = st.columns(2)
+    with w1:
+        st.markdown("**Top Put OI Walls (Support)**")
+        st.dataframe(
+            pd.DataFrame(oc_m.put_oi_walls, columns=["Strike", "Put OI"]),
+            width="stretch",
+            hide_index=True,
+        )
+    with w2:
+        st.markdown("**Top Call OI Walls (Resistance)**")
+        st.dataframe(
+            pd.DataFrame(oc_m.call_oi_walls, columns=["Strike", "Call OI"]),
+            width="stretch",
+            hide_index=True,
+        )
+
+    c_oi1, c_oi2 = st.columns(2)
+    with c_oi1:
+        st.plotly_chart(create_oi_chart(oc_res, oc_m), width="stretch", theme=None)
+    with c_oi2:
+        st.plotly_chart(create_chg_oi_chart(oc_res, oc_m), width="stretch", theme=None)
+
+    st.subheader("Full Strike Table (±12 strikes around ATM)")
+    oc_df = oc_res.chain.copy()
+    atm_idx = int((oc_df["strike"] - oc_m.atm_strike).abs().idxmin())
+    oc_view = oc_df.iloc[max(0, atm_idx - 12) : min(len(oc_df), atm_idx + 13)].copy()
+    oc_view["ATM"] = oc_view["strike"].apply(lambda s: "🎯 ATM" if s == oc_m.atm_strike else "")
+    ordered_cols = [
+        "ce_oi", "ce_chg_oi", "ce_vol", "ce_iv", "ce_ltp",
+        "strike", "ATM",
+        "pe_ltp", "pe_iv", "pe_vol", "pe_chg_oi", "pe_oi",
+    ]
+    st.dataframe(oc_view[ordered_cols], width="stretch", hide_index=True)
+
+# === TAB 3: Walk-Forward Backtester ===
+with tab3:
+    st.subheader(f"🧪 Zero-Lookahead Walk-Forward Backtester — {cfg.display_name} ({ltf})")
+    st.caption(
+        "Replays historical candles strictly bar-by-bar (only using past bars ≤ t) across Market Structure, "
+        "S/R, FVG, Order Blocks, Breaker Blocks & CVD. (Historical NSE OI is not available free, so OI is excluded from historical replay.)"
+    )
+    bc1, bc2, bc3, bc4 = st.columns(4)
+    with bc1:
+        bt_threshold = st.slider("Entry Score Threshold (±)", 20, 70, 35, 5, key="bt_thr")
+    with bc2:
+        bt_rr = st.slider("Target Reward:Risk (R)", 1.0, 4.0, 2.0, 0.25, key="bt_rr")
+    with bc3:
+        bt_cost = st.number_input("Slippage + Cost (Index pts)", 0.0, 30.0, 4.0, 1.0, key="bt_cost")
+    with bc4:
+        bt_eod = st.checkbox("Square off Intraday @ 15:15 IST", value=(ltf in ("1m", "5m", "15m")), key="bt_eod")
+
+    if st.button("▶️ Run Walk-Forward Backtest", type="primary"):
+        with st.spinner("Replaying historical bars without lookahead..."):
+            bt_res = run_walk_forward_backtest(
+                df=bundle["ltf_res"].df,
+                htf_df=bundle["htf_res"].df,
+                daily_df=bundle["daily_res"].df,
+                score_threshold=bt_threshold,
+                rr_ratio=bt_rr,
+                swing_len=swing_len,
+                fvg_atr_ratio=fvg_atr_ratio,
+                zone_tol_pct=zone_tol_pct,
+                slippage_and_cost_pts=float(bt_cost),
+                intraday_eod_exit=bt_eod,
+            )
+        b1, b2, b3, b4, b5, b6 = st.columns(6)
+        b1.metric("Total Trades", bt_res.total_trades)
+        b2.metric("Win Rate", f"{bt_res.win_rate:.1f}%", f"{bt_res.wins}W / {bt_res.losses}L")
+        b3.metric("Profit Factor", f"{bt_res.profit_factor:.2f}")
+        b4.metric("Expectancy", f"{bt_res.expectancy_r:+.2f} R")
+        b5.metric("Net Points", f"{bt_res.net_points:+.1f}")
+        b6.metric("Max Drawdown", f"-{bt_res.max_drawdown_points:.1f} pts")
+
+        if not bt_res.equity_curve.empty:
+            st.plotly_chart(create_equity_chart(bt_res.equity_curve), width="stretch", theme=None)
+            st.dataframe(bt_res.trades, width="stretch", hide_index=True)
+        else:
+            st.warning("No trades met the threshold on this lookback window. Try lowering Entry Score Threshold or switching to 5m/15m.")
+
+# === TAB 4: Trade Journal & OI History ===
+with tab4:
+    j_hdr1, j_hdr2 = st.columns([3.5, 1])
+    with j_hdr1:
+        st.subheader(f"📒 Persistent Trade Journal (Live Mark-to-Market) — Backend: {DB.backend_name}")
+    with j_hdr2:
+        if st.button("🔄 Refresh Live P&L", width="stretch", key="refresh_journal_pnl"):
+            st.cache_data.clear()
+
+    stats = DB.get_journal_stats()
+    journal_df = DB.get_journal(limit=100)
+
+    # Enrich journal rows with realtime Spot, live Option LTP, F&O Charges & Unrealized P&L
+    spot_map: Dict[str, float] = {index_key: bundle["spot"]}
+    chain_map: Dict[str, pd.DataFrame] = {index_key: bundle["oc_res"].chain}
+    if not journal_df.empty:
+        open_indices = set(journal_df[journal_df["status"].isin(["SIGNAL", "PAPER_OPEN"])]["index_key"].tolist())
+        for idx_k in open_indices:
+            if idx_k not in spot_map and idx_k in INDICES:
+                try:
+                    sub_b = _build_bundle(static_bucket, None) if idx_k == index_key else run_full_analysis(
+                        index_key=idx_k, ltf=ltf, htf=htf, data_mode=data_mode, selected_expiry=None,
+                        swing_len=swing_len, fvg_atr_ratio=fvg_atr_ratio, reset_cvd_daily=reset_cvd_daily,
+                        zone_tol_pct=zone_tol_pct, cache_bucket=static_bucket,
+                    )
+                    spot_map[idx_k] = sub_b["spot"]
+                    chain_map[idx_k] = sub_b["oc_res"].chain
+                except Exception:
+                    pass
+        journal_df = enrich_journal_with_live_prices(journal_df, spot_map, chain_map)
+
+    open_pnl_sum = (
+        float(journal_df[journal_df["status"].isin(["SIGNAL", "PAPER_OPEN"])]["live_net_pnl"].sum())
+        if (not journal_df.empty and "live_net_pnl" in journal_df.columns)
+        else 0.0
+    )
+
+    j1, j2, j3, j4, j5, j6 = st.columns(6)
+    j1.metric("Logged Signals", stats["total_signals"])
+    j2.metric("Closed Trades", stats["closed_trades"])
+    j3.metric("Win Rate", f"{stats['win_rate']:.1f}%")
+    j4.metric("Profit Factor", f"{stats['profit_factor']:.2f}")
+    j5.metric("Open Unrealized P&L", f"₹{open_pnl_sum:+,.0f}")
+    j6.metric("Closed Paper P&L", f"₹{stats['total_pnl']:+,.0f}", f"Today: ₹{daily_pnl:+,.0f}")
+
+    if not journal_df.empty:
+        display_cols = [
+            c for c in [
+                "id", "created_at", "index_key", "timeframe", "action", "bias", "score",
+                "spot_entry", "live_spot", "entry_zone", "stop_loss", "target", "target_2", "risk_reward",
+                "option_contract", "lots", "option_entry_price", "live_opt_ltp", "option_exit_price",
+                "est_charges", "live_net_pnl", "status", "notes",
+            ] if c in journal_df.columns
+        ]
+        st.dataframe(journal_df[display_cols], width="stretch", hide_index=True)
+
+        st.markdown("**Update Outcome / Close Position**")
+        u1, u2, u3, u4, u5, u6 = st.columns([0.8, 1.2, 1.1, 1.5, 1.1, 1.2])
+        with u1:
+            edit_id = st.selectbox("Trade ID", options=journal_df["id"].tolist())
+        row_match = journal_df[journal_df["id"] == edit_id].iloc[0]
+        live_ltp_default = float(row_match.get("live_opt_ltp") or row_match.get("option_entry_price") or 0.0)
+        with u2:
+            new_status = st.selectbox("Outcome", options=["PAPER_OPEN", "TARGET_HIT", "SL_HIT", "CLOSED"])
+        with u3:
+            exit_opt_px = st.number_input("Exit Price (₹)", min_value=0.0, value=live_ltp_default, step=5.0)
+        with u4:
+            edit_note = st.text_input("Notes", value=str(row_match.get("notes") or ""))
+        with u5:
+            st.write("")
+            if st.button("Save Outcome", width="stretch"):
+                qty = int(row_match["lots"] or 1) * INDICES.get(row_match["index_key"], cfg).lot_size
+                entry_px = float(row_match["option_entry_price"] or 0.0)
+                chg = estimate_fno_charges(entry_px, exit_opt_px, qty) if exit_opt_px > 0 and entry_px > 0 else 0.0
+                calc_pnl = ((exit_opt_px - entry_px) * qty - chg) if exit_opt_px > 0 and entry_px > 0 else 0.0
+                DB.update_trade_outcome(edit_id, new_status, calc_pnl, exit_opt_px, edit_note)
+                st.success(f"Updated trade #{edit_id} ({new_status}, Net P&L ₹{calc_pnl:+,.0f} after ₹{chg:.0f} charges).")
+                st.rerun()
+        with u6:
+            st.write("")
+            if st.button("⚡ Close @ Live LTP", width="stretch"):
+                qty = int(row_match["lots"] or 1) * INDICES.get(row_match["index_key"], cfg).lot_size
+                entry_px = float(row_match["option_entry_price"] or 0.0)
+                chg = estimate_fno_charges(entry_px, live_ltp_default, qty) if live_ltp_default > 0 and entry_px > 0 else 0.0
+                calc_pnl = ((live_ltp_default - entry_px) * qty - chg) if live_ltp_default > 0 and entry_px > 0 else 0.0
+                DB.update_trade_outcome(edit_id, "CLOSED", calc_pnl, live_ltp_default, edit_note or "Closed at live LTP")
+                st.success(f"Closed trade #{edit_id} @ ₹{live_ltp_default:.2f} (Net P&L ₹{calc_pnl:+,.0f}).")
+                st.rerun()
+    else:
+        st.info("No signals or paper trades logged yet. Triggered setups and manual logs are saved automatically.")
+
+    st.divider()
+    st.subheader(f"📈 Saved Intraday OI & PCR History ({index_key})")
+    oi_hist = DB.get_oi_history(index_key=index_key, limit=200)
+    if len(oi_hist) >= 2:
+        st.plotly_chart(create_oi_history_chart(oi_hist, index_key), width="stretch", theme=None)
+    else:
+        st.info("Intraday OI snapshots are automatically saved every 2 minutes while Tab 1 Live mode is running.")
+
+# === TAB 5: All-Index Scanner & Best Moving Stocks ===
+with tab5:
+    st.subheader("🧭 Multi-Index Indian Options Scanner")
+    st.caption(f"Scanning NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY & SENSEX on {ltf} (HTF: {htf})")
+
+    if st.button("🚀 Run All-Index Scan", type="primary"):
+        scan_rows = []
+        progress = st.progress(0)
+        nse_ov_scan = load_nse_overview(data_mode, static_bucket)
+        keys = list(INDICES.keys())
+        for i, idx_k in enumerate(keys):
+            res = run_full_analysis(
+                index_key=idx_k,
+                ltf=ltf,
+                htf=htf,
+                data_mode=data_mode,
+                selected_expiry=None,
+                swing_len=swing_len,
+                fvg_atr_ratio=fvg_atr_ratio,
+                reset_cvd_daily=reset_cvd_daily,
+                zone_tol_pct=zone_tol_pct,
+                cache_bucket=static_bucket,
+            )
+            c = res["confluence"]
+            m = res["oc_metrics"]
+            s = res["smc"]
+            snap_i = nse_ov_scan.indices.get(idx_k) if nse_ov_scan else None
+            scan_spot = snap_i.last if (snap_i and snap_i.last > 0) else res["spot"]
+            breadth_txt = f"{snap_i.advances}A / {snap_i.declines}D ({snap_i.pct_change:+.2f}%)" if snap_i else "N/A"
+            scan_rows.append(
+                {
+                    "Index": idx_k,
+                    "Spot": round(scan_spot, 2),
+                    "NSE Breadth": breadth_txt,
+                    "Bias": f"{_bias_color(c.bias)} {c.bias}",
+                    "Score": c.score,
+                    f"Struct ({ltf})": res["ltf_struct"].trend,
+                    f"HTF ({htf})": res["htf_struct"].trend,
+                    "PCR (OI)": m.pcr_oi,
+                    "Near-ATM PCR": m.near_atm_pcr_oi,
+                    "CVD": res["cvd"].cvd_trend,
+                    "Active FVGs": len(s.active_fvgs),
+                    "Active OBs": len(s.active_order_blocks),
+                    "Active Breakers": len(s.active_breaker_blocks),
+                    "Key Support (PE Wall)": m.put_oi_walls[0][0] if m.put_oi_walls else None,
+                    "Key Resistance (CE Wall)": m.call_oi_walls[0][0] if m.call_oi_walls else None,
+                }
+            )
+            progress.progress((i + 1) / len(keys))
+        st.dataframe(
+            pd.DataFrame(scan_rows).sort_values("Score", ascending=False),
+            width="stretch",
+            hide_index=True,
+        )
+    else:
+        st.info("Click **Run All-Index Scan** to score all 5 Indian indices side-by-side.")
+
+    st.divider()
+    st.subheader("📈 Best Moving Stocks (Both Directions) by Index")
+    mv_c1, mv_c2 = st.columns([2, 1])
+    with mv_c1:
+        movers_scope = st.selectbox(
+            "Select Index Constituents to Scan",
+            options=["ALL INDICES"] + list(INDICES.keys()),
+            index=0,
+        )
+    with mv_c2:
+        st.write("")
+        scan_movers_btn = st.button("📊 Scan Top Bullish & Bearish Movers", width="stretch")
+
+    if scan_movers_btn or movers_scope != "ALL INDICES":
+        target_indices = list(INDICES.keys()) if movers_scope == "ALL INDICES" else [movers_scope]
+        is_demo = data_mode == "Demo / Offline"
+        for idx_k in target_indices:
+            mv = fetch_index_movers(idx_k, demo_mode=is_demo)
+            with st.expander(f"**{idx_k}** — {mv.breadth_summary} (Source: {mv.source})", expanded=(len(target_indices) == 1 or idx_k == index_key)):
+                mc1, mc2 = st.columns(2)
+                with mc1:
+                    st.markdown("**🟢 Top Bullish Movers (Gainers + Volume)**")
+                    if not mv.bullish_movers.empty:
+                        st.dataframe(mv.bullish_movers, width="stretch", hide_index=True)
+                    else:
+                        st.info("No bullish movers in this snapshot.")
+                with mc2:
+                    st.markdown("**🔴 Top Bearish Movers (Losers + Volume)**")
+                    if not mv.bearish_movers.empty:
+                        st.dataframe(mv.bearish_movers, width="stretch", hide_index=True)
+                    else:
+                        st.info("No bearish movers in this snapshot.")
+    else:
+        st.info("Click **Scan Top Bullish & Bearish Movers** (or pick a single index) to view heavyweight gainers, losers, and breadth for each index.")
+
+    st.divider()
+    st.subheader("🔥 Official NSE F&O Open Interest Spurts (Institutional Activity)")
+    spurts_df = load_nse_oi_spurts(data_mode, static_bucket)
+    if not spurts_df.empty:
+        st.dataframe(spurts_df, width="stretch", hide_index=True)
+    else:
+        st.info("Live NSE F&O OI spurts appear when Live Public mode is active and NSE responds.")
+
+# === TAB 6: Production, Telegram & Cloud Guide ===
+with tab6:
+    st.subheader("📲 Telegram Bot Setup (Target: +91 9846278548)")
+    st.info(
+        "Important: **Telegram Chat ID** is a **numeric ID** (like `123456789`), **NOT** your bot name (`Tradebuddy`) "
+        "and **NOT** your `@username`. Open your bot (`@Tradebuddy_bot` etc.) in Telegram, tap **Start (`/start`)**, "
+        "and click **Auto-Detect Chat ID** below — it will fill the exact number automatically!"
+    )
+
+    if "tg_flash" in st.session_state:
+        st.success(st.session_state.pop("tg_flash"))
+
+    tg_c1, tg_c2 = st.columns(2)
+    with tg_c1:
+        tg_token_in = st.text_input(
+            "Telegram Bot Token (from @BotFather)",
+            type="password",
+            key="tg_token_input",
+        )
+    with tg_c2:
+        tg_chat_in = st.text_input(
+            "Telegram Numeric Chat ID (auto-filled below)",
+            key="tg_chat_input",
+        )
+
+    if tg_chat_in and not tg_chat_in.strip().lstrip("-").isdigit():
+        st.warning(
+            f"`{tg_chat_in}` looks like a name/username, not a numeric Chat ID. "
+            "Tap `/start` on your bot in Telegram and click **Auto-Detect Chat ID**."
+        )
+
+    b_tg1, b_tg2, b_tg3 = st.columns(3)
+    with b_tg1:
+        if st.button("🔍 Auto-Detect Chat ID", width="stretch"):
+            try:
+                cid, msg = detect_telegram_chat_id(tg_token_in)
+                if cid:
+                    st.session_state["tg_pending_chat_id"] = cid
+                    save_env_values({"TELEGRAM_BOT_TOKEN": tg_token_in, "TELEGRAM_CHAT_ID": cid})
+                    st.session_state["tg_flash"] = f"{msg} Auto-saved to .env!"
+                    st.rerun()
+                else:
+                    st.warning(msg)
+            except Exception as exc:
+                st.error(f"Auto-detect failed: {exc}")
+    with b_tg2:
+        if st.button("💾 Save Bot Config to .env", width="stretch"):
+            save_env_values(
+                {
+                    "TELEGRAM_BOT_TOKEN": tg_token_in,
+                    "TELEGRAM_CHAT_ID": tg_chat_in,
+                }
+            )
+            st.success("Saved TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to .env!")
+    with b_tg3:
+        if st.button("📨 Send Test Trade Alert", width="stretch"):
+            conf_now = bundle["confluence"]
+            oc_now = bundle["oc_metrics"]
+            spot_now = bundle["spot"]
+            test_alert = evaluate_trigger(
+                index_key=index_key,
+                timeframe=ltf,
+                spot=spot_now,
+                bar_timestamp="TEST",
+                confluence=conf_now,
+                threshold=0,
+                require_trigger_ready=False,
+                lots=1,
+            )
+            if test_alert:
+                ok, msg = send_telegram_message(
+                    tg_token_in,
+                    tg_chat_in,
+                    format_telegram_alert(test_alert),
+                )
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+    st.divider()
+    st.subheader("🗄️ Free Cloud Hosting + Persistent Database Storage")
+    st.markdown(
+        f"**Active Database Backend:** `{DB.backend_name}`\n\n"
+        """
+Because free app hosts (like **Streamlit Community Cloud** or **Hugging Face Spaces**) wipe local files on restart, connect a **free persistent PostgreSQL database** so your Trade Journal & OI History are never lost:
+
+1. **Database (Free Forever, Persistent)**:
+   - Create a free project at **Supabase** (`supabase.com` — 500 MB Postgres) or **Neon** (`neon.tech` — 0.5 GB Postgres).
+   - Copy your Postgres connection string (`postgresql://postgres:...@...:5432/postgres`).
+   - Add `DATABASE_URL="postgresql://..."` in `.env` (local) or **Streamlit App Settings → Secrets** (cloud). `storage.py` automatically creates `trade_journal` and `oi_snapshots` tables in Postgres!
+2. **Free App Hosting**:
+   - **Streamlit Community Cloud (`share.streamlit.io`)**: Push this folder (`.gitignore` already protects `.venv`, `.env`, `trading_data.db`) to GitHub → deploy `app.py` → paste `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and broker keys into **Secrets**.
+   - **Hugging Face Spaces / Docker**: Use the included `Dockerfile` (`port 8501`).
+   - **Oracle Cloud Always Free Tier**: Free `24/7` ARM VM with 200 GB persistent disk (no sleeping).
+3. **Important NSE Cloud Note**: Public `nseindia.in` often blocks cloud datacenter IPs (`403`). For reliable cloud hosting (and live SENSEX option chains), switch **Data Feed Mode** to **Broker API (DhanHQ)** or **Broker API (Zerodha Kite)** and set `DHAN_CLIENT_ID` + `DHAN_ACCESS_TOKEN` (or Kite keys) in Secrets.
+        """
+    )
+    st.caption(
+        f"Last loaded: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | "
+        f"Chart Auto-Refresh: {refresh_choice} (Tab 1 only) | Storage: {DB.backend_name}"
+    )

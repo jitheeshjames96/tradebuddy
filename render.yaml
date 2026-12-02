@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: indian-options-dashboard
+    runtime: docker
+    plan: free
+    envVars:
+      - key: DATA_PROVIDER
+        value: free
+      - key: DATABASE_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: DHAN_CLIENT_ID
+        sync: false
+      - key: DHAN_ACCESS_TOKEN
+        sync: false

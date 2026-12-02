@@ -175,11 +175,15 @@ def generate_demo_option_chain(
                 "ce_vol": ce_vol,
                 "ce_iv": ce_iv,
                 "ce_ltp": ce_ltp,
+                "ce_chg": round(float(rng.normal(0, ce_ltp * 0.04)), 2),
+                "ce_pchg": round(float(rng.normal(0, 4.0)), 2),
                 "pe_oi": pe_oi,
                 "pe_chg_oi": pe_chg,
                 "pe_vol": pe_vol,
                 "pe_iv": pe_iv,
                 "pe_ltp": pe_ltp,
+                "pe_chg": round(float(rng.normal(0, pe_ltp * 0.04)), 2),
+                "pe_pchg": round(float(rng.normal(0, 4.0)), 2),
             }
         )
 

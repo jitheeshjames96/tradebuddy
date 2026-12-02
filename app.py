@@ -34,9 +34,10 @@ from analysis.trade_manager import (
     notify_setup_signal,
     notify_trade_executed,
     notify_trade_manual_exit,
+    resolve_open_signals,
 )
 from auth import is_google_oidc_configured, require_google_auth
-from config import INDICES
+from config import INDICES, get_effective_lot_size
 from data.broker_adapter import get_config_value, get_providers
 from data.demo_data import generate_demo_ohlcv, generate_demo_option_chain
 from data.nse_market_data import NSEMarketClient, NSEMarketOverview
@@ -193,6 +194,7 @@ def run_full_analysis(
         oc_metrics=oc_metrics,
         zone_tolerance_pct=zone_tol_pct,
         index_key=index_key,
+        df=df,
     )
 
     return {
@@ -293,23 +295,23 @@ with st.sidebar:
     with c_r2:
         daily_max_loss_pct = st.number_input("Max Daily Loss (%)", min_value=1.0, max_value=10.0, value=3.0, step=0.5)
     auto_manage_sl_tgt = st.checkbox(
-        "Auto-Manage SL / T1 Trail / T2 / 15:20 EOD",
+        "Auto-Manage SL / Trail SL / T2 / 15:20 EOD",
         value=True,
-        help="Automatically trails SL to Breakeven at Target 1, closes trades at Hard SL / Target 2 / 15:20 IST EOD, and sends 5-min Telegram updates.",
+        help="Progressively trails SL (50% risk cut at 50% T1, Breakeven at 75% T1, Profit Lock at T1, T1 Lock mid-runner), closes at SL/T2/15:20 IST, and sends 5m P&L Telegram updates.",
     )
     auto_exec_paper = st.checkbox(
         "Auto-Log Triggered Setups as Paper Trades",
         value=False,
-        help="When checked, valid BUY CE/PE setup triggers automatically open a tracked PAPER_OPEN position.",
+        help="When checked, valid BUY CE/PE setup triggers automatically open a tracked PAPER_OPEN position (max 1 active trade per index).",
     )
 
     st.divider()
     st.subheader("🚨 Auto-Trigger Alerts")
     trigger_threshold = st.slider(
         "Min Confluence Score to Trigger (±)",
-        min_value=20,
-        max_value=80,
-        value=45,
+        min_value=30,
+        max_value=85,
+        value=50,
         step=5,
     )
     enable_macos_notify = st.checkbox("macOS Desktop Notification", value=True)
@@ -471,6 +473,7 @@ def render_live_chart_tab() -> None:
         row = atm_rows.iloc[0]
         est_opt_ltp = float(row["pe_ltp"] if conf.score < 0 else row["ce_ltp"]) or 120.0
 
+    eff_lot_size = get_effective_lot_size(index_key, oc_res.expiry)
     cur_daily_pnl = DB.get_daily_pnl()
     risk_plan = compute_risk_plan(
         index_key=index_key,
@@ -481,6 +484,7 @@ def render_live_chart_tab() -> None:
         spot=spot,
         invalidation_level=conf.invalidation_level,
         option_ltp=est_opt_ltp,
+        expiry=oc_res.expiry,
     )
 
     if risk_plan.trading_halted:
@@ -498,23 +502,41 @@ def render_live_chart_tab() -> None:
         else None
     )
 
-    # Manage all open PAPER_OPEN trades (Hard SL, T1 Breakeven Trail, T2, EOD, and 5-min Telegram updates)
+    # Fetch live spot & expiry-exact option chains for active PAPER_OPEN and SIGNAL rows
     open_df_live = DB.get_open_paper_trades()
+    sig_df_live = DB.get_open_signals()
+    active_all_live = pd.concat([open_df_live, sig_df_live], ignore_index=True) if (not open_df_live.empty or not sig_df_live.empty) else pd.DataFrame()
+    live_spot_map: Dict[str, float] = {index_key: spot}
+    live_chain_map: Dict[object, pd.DataFrame] = {index_key: oc_res.chain}
+    if oc_res.expiry:
+        live_chain_map[(index_key, oc_res.expiry)] = oc_res.chain
+    if not active_all_live.empty:
+        needed_pairs = set()
+        for _, arow in active_all_live.iterrows():
+            ok_idx = str(arow.get("index_key", ""))
+            ok_exp = str(arow.get("expiry") or "")
+            if ok_idx in INDICES:
+                needed_pairs.add((ok_idx, ok_exp or None))
+        for ok_idx, ok_exp in needed_pairs:
+            if ok_idx in live_spot_map and (ok_exp is None or (ok_idx, ok_exp) in live_chain_map):
+                continue
+            try:
+                sub_live = run_full_analysis(
+                    index_key=ok_idx, ltf=ltf, htf=htf, data_mode=data_mode, selected_expiry=ok_exp,
+                    swing_len=swing_len, fvg_atr_ratio=fvg_atr_ratio, reset_cvd_daily=reset_cvd_daily,
+                    zone_tol_pct=zone_tol_pct, cache_bucket=live_bucket,
+                )
+                live_spot_map[ok_idx] = sub_live["spot"]
+                live_chain_map[ok_idx] = sub_live["oc_res"].chain
+                if sub_live["oc_res"].expiry:
+                    live_chain_map[(ok_idx, sub_live["oc_res"].expiry)] = sub_live["oc_res"].chain
+            except Exception:
+                pass
+
+    # Silently resolve stale/expired SIGNAL rows before evaluating new setups
+    resolve_open_signals(DB, live_spot_map, live_chain_map)
+
     if not open_df_live.empty:
-        live_spot_map: Dict[str, float] = {index_key: spot}
-        live_chain_map: Dict[str, pd.DataFrame] = {index_key: oc_res.chain}
-        for open_idx_k in set(open_df_live["index_key"].tolist()):
-            if open_idx_k not in live_spot_map and open_idx_k in INDICES:
-                try:
-                    sub_live = run_full_analysis(
-                        index_key=open_idx_k, ltf=ltf, htf=htf, data_mode=data_mode, selected_expiry=None,
-                        swing_len=swing_len, fvg_atr_ratio=fvg_atr_ratio, reset_cvd_daily=reset_cvd_daily,
-                        zone_tol_pct=zone_tol_pct, cache_bucket=live_bucket,
-                    )
-                    live_spot_map[open_idx_k] = sub_live["spot"]
-                    live_chain_map[open_idx_k] = sub_live["oc_res"].chain
-                except Exception:
-                    pass
         managed_events = manage_open_trades(
             db=DB,
             spot_map=live_spot_map,
@@ -524,7 +546,7 @@ def render_live_chart_tab() -> None:
             is_demo=(data_mode == "Demo / Offline"),
         )
         for ev in managed_events:
-            if ev.event_type in ("SL_HIT", "TARGET_HIT", "EOD_CLOSE", "T1_TRAIL"):
+            if ev.event_type in ("SL_HIT", "TARGET_HIT", "EOD_CLOSE", "TRAIL_HALF", "TRAIL_BE", "T1", "TRAIL_RUN", "T1_TRAIL"):
                 st.info(f"🛡️ **Trade #{ev.trade_id} ({ev.contract}) — {ev.event_type}:** {ev.detail}")
 
     latest_bar_ts = str(live_bundle["ltf_res"].df.index[-1]) if not live_bundle["ltf_res"].df.empty else "na"
@@ -539,43 +561,21 @@ def render_live_chart_tab() -> None:
     )
     opt_contract = conf.trade_plan.contract if conf.trade_plan else f"{index_key} {oc_m.atm_strike:.0f} {'CE' if conf.score >= 0 else 'PE'}"
     if alert is not None:
-        inserted = DB.record_signal(
-            bar_key=alert.bar_key,
-            index_key=alert.index_key,
-            timeframe=alert.timeframe,
-            bias=alert.bias,
-            score=alert.score,
-            spot_entry=alert.spot,
-            entry_zone=alert.entry_zone,
-            stop_loss=alert.invalidation,
-            target=alert.target,
-            lots=risk_plan.recommended_lots,
-            option_contract=opt_contract,
-            option_entry_price=est_opt_ltp,
-            status="SIGNAL",
-            action=alert.action,
-            target_2=alert.target_2,
-            risk_reward=alert.risk_reward,
-        )
-        if inserted and alert.bar_key not in st.session_state["seen_trigger_keys"]:
-            st.session_state["seen_trigger_keys"].add(alert.bar_key)
-            dispatch_notifications(
-                alert,
-                enable_macos_notify=enable_macos_notify,
-                enable_sound=enable_sound,
-                enable_telegram=False,
+        alert_dir = "BULLISH" if alert.score >= 0 else "BEARISH"
+        lock_state = DB.has_active_setup_or_trade(index_key, direction=alert_dir, signal_cooldown_minutes=60)
+        if lock_state == "ACTIVE_TRADE":
+            st.info(
+                f"🔒 **{index_key} Setup Ready ({alert.action} {opt_contract}, Score {alert.score:+d})** — "
+                "New trigger locked because an active `PAPER_OPEN` trade is already being managed until SL/Target/Close."
             )
-        if tg_sender is not None:
-            notify_setup_signal(DB, alert, send_fn=tg_sender, cooldown_seconds=900)
-
-        if (
-            auto_exec_paper
-            and not risk_plan.trading_halted
-            and not DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=900)
-        ):
-            auto_key = f"AUTO_PAPER|{alert.bar_key}"
-            if DB.record_signal(
-                bar_key=auto_key,
+        elif lock_state == "ACTIVE_SIGNAL":
+            st.info(
+                f"✅ **Active Setup Already Monitored ({alert.action} {opt_contract}, Score {alert.score:+d})** — "
+                f"Entry: `{alert.entry_zone}` | SL: `{alert.invalidation or 'N/A'}` | T1: `{alert.target or 'N/A'}` (duplicate bar triggers suppressed)."
+            )
+        else:
+            inserted = DB.record_signal(
+                bar_key=alert.bar_key,
                 index_key=alert.index_key,
                 timeframe=alert.timeframe,
                 bias=alert.bias,
@@ -587,44 +587,85 @@ def render_live_chart_tab() -> None:
                 lots=risk_plan.recommended_lots,
                 option_contract=opt_contract,
                 option_entry_price=est_opt_ltp,
-                status="PAPER_OPEN",
-                notes="Auto-executed on setup trigger",
+                status="SIGNAL",
                 action=alert.action,
                 target_2=alert.target_2,
                 risk_reward=alert.risk_reward,
-            ):
-                auto_row = DB.get_trade_by_bar_key(auto_key)
-                if auto_row:
-                    notify_trade_executed(
-                        db=DB,
-                        trade_id=int(auto_row["id"]),
-                        index_key=alert.index_key,
-                        timeframe=alert.timeframe,
-                        contract=opt_contract,
-                        action=alert.action,
-                        lots=risk_plan.recommended_lots,
-                        spot_entry=alert.spot,
-                        opt_entry=est_opt_ltp,
-                        stop_loss=alert.invalidation,
-                        target_1=alert.target,
-                        target_2=alert.target_2,
-                        risk_reward=alert.risk_reward,
-                        max_risk_inr=risk_plan.max_risk_inr,
-                        score=alert.score,
-                        bias=alert.bias,
-                        send_fn=tg_sender,
-                    )
+                expiry=oc_res.expiry,
+                lot_size=eff_lot_size,
+            )
+            if inserted and alert.bar_key not in st.session_state["seen_trigger_keys"]:
+                st.session_state["seen_trigger_keys"].add(alert.bar_key)
+                dispatch_notifications(
+                    alert,
+                    enable_macos_notify=enable_macos_notify,
+                    enable_sound=enable_sound,
+                    enable_telegram=False,
+                )
+            if tg_sender is not None:
+                notify_setup_signal(DB, alert, send_fn=tg_sender, cooldown_seconds=900)
 
-        banner_msg = (
-            f"🚨 **SETUP TRIGGERED ({alert.bias}, Score {alert.score:+d})** — "
-            f"{alert.index_key} {alert.timeframe} @ {alert.spot:.2f} | "
-            f"Entry Zone: `{alert.entry_zone}` | SL Ref: `{alert.invalidation or 'N/A'}` | "
-            f"Target: `{alert.target or 'N/A'}` | Suggested: `{risk_plan.recommended_lots} lot(s) {opt_contract}`"
-        )
-        if alert.score > 0:
-            st.success(banner_msg)
-        else:
-            st.error(banner_msg)
+            if (
+                auto_exec_paper
+                and not risk_plan.trading_halted
+                and not DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=900)
+            ):
+                auto_key = f"AUTO_PAPER|{alert.bar_key}"
+                if DB.record_signal(
+                    bar_key=auto_key,
+                    index_key=alert.index_key,
+                    timeframe=alert.timeframe,
+                    bias=alert.bias,
+                    score=alert.score,
+                    spot_entry=alert.spot,
+                    entry_zone=alert.entry_zone,
+                    stop_loss=alert.invalidation,
+                    target=alert.target,
+                    lots=risk_plan.recommended_lots,
+                    option_contract=opt_contract,
+                    option_entry_price=est_opt_ltp,
+                    status="PAPER_OPEN",
+                    notes="Auto-executed on setup trigger",
+                    action=alert.action,
+                    target_2=alert.target_2,
+                    risk_reward=alert.risk_reward,
+                    expiry=oc_res.expiry,
+                    lot_size=eff_lot_size,
+                ):
+                    auto_row = DB.get_trade_by_bar_key(auto_key)
+                    if auto_row:
+                        notify_trade_executed(
+                            db=DB,
+                            trade_id=int(auto_row["id"]),
+                            index_key=alert.index_key,
+                            timeframe=alert.timeframe,
+                            contract=opt_contract,
+                            action=alert.action,
+                            lots=risk_plan.recommended_lots,
+                            spot_entry=alert.spot,
+                            opt_entry=est_opt_ltp,
+                            stop_loss=alert.invalidation,
+                            target_1=alert.target,
+                            target_2=alert.target_2,
+                            risk_reward=alert.risk_reward,
+                            max_risk_inr=risk_plan.max_risk_inr,
+                            score=alert.score,
+                            bias=alert.bias,
+                            send_fn=tg_sender,
+                            expiry=oc_res.expiry,
+                            lot_size=eff_lot_size,
+                        )
+
+            banner_msg = (
+                f"🚨 **SETUP TRIGGERED ({alert.bias}, Score {alert.score:+d})** — "
+                f"{alert.index_key} {alert.timeframe} @ {alert.spot:.2f} | "
+                f"Entry Zone: `{alert.entry_zone}` | SL Ref: `{alert.invalidation or 'N/A'}` | "
+                f"Target: `{alert.target or 'N/A'}` | Suggested: `{risk_plan.recommended_lots} lot(s) ({risk_plan.quantity} qty) {opt_contract}`"
+            )
+            if alert.score > 0:
+                st.success(banner_msg)
+            else:
+                st.error(banner_msg)
     elif abs(conf.score) >= trigger_threshold and conf.trigger_status_note:
         st.warning(
             f"⏳ **BIAS {conf.bias} (Score {conf.score:+d}) — NOT TRIGGERED YET:** {conf.trigger_status_note}"
@@ -761,6 +802,8 @@ def render_live_chart_tab() -> None:
                     action=tp.action if tp else "",
                     target_2=tp.target_2 if tp else None,
                     risk_reward=tp.risk_reward if tp else None,
+                    expiry=oc_res.expiry,
+                    lot_size=eff_lot_size,
                 )
                 logged_row = DB.get_trade_by_bar_key(manual_key)
                 tg_ok = False
@@ -783,6 +826,8 @@ def render_live_chart_tab() -> None:
                         score=conf.score,
                         bias=conf.bias,
                         send_fn=tg_sender,
+                        expiry=oc_res.expiry,
+                        lot_size=eff_lot_size,
                     )
                 DB.record_user_activity(
                     session_id=st.session_state["session_id"],
@@ -904,9 +949,11 @@ with tab2:
     oc_view = oc_df.iloc[max(0, atm_idx - 12) : min(len(oc_df), atm_idx + 13)].copy()
     oc_view["ATM"] = oc_view["strike"].apply(lambda s: "🎯 ATM" if s == oc_m.atm_strike else "")
     ordered_cols = [
-        "ce_oi", "ce_chg_oi", "ce_vol", "ce_iv", "ce_ltp",
-        "strike", "ATM",
-        "pe_ltp", "pe_iv", "pe_vol", "pe_chg_oi", "pe_oi",
+        c for c in [
+            "ce_oi", "ce_chg_oi", "ce_vol", "ce_iv", "ce_ltp", "ce_chg", "ce_pchg",
+            "strike", "ATM",
+            "pe_ltp", "pe_chg", "pe_pchg", "pe_iv", "pe_vol", "pe_chg_oi", "pe_oi",
+        ] if c in oc_view.columns
     ]
     st.dataframe(oc_view[ordered_cols], width="stretch", hide_index=True)
 
@@ -980,24 +1027,35 @@ with tab4:
     stats = DB.get_journal_stats()
     journal_df = DB.get_journal(limit=100)
 
-    # Enrich journal rows with realtime Spot, live Option LTP, F&O Charges & Unrealized P&L
+    # Enrich journal rows with realtime Spot, expiry-exact Option LTP, Premium Chg, Charges & Net P&L
     j_bundle = _build_bundle(j_bucket, selected_expiry) if st.session_state["journal_nonce"] > 0 else bundle
     spot_map: Dict[str, float] = {index_key: j_bundle["spot"]}
-    chain_map: Dict[str, pd.DataFrame] = {index_key: j_bundle["oc_res"].chain}
+    chain_map: Dict[object, pd.DataFrame] = {index_key: j_bundle["oc_res"].chain}
+    if j_bundle["oc_res"].expiry:
+        chain_map[(index_key, j_bundle["oc_res"].expiry)] = j_bundle["oc_res"].chain
     if not journal_df.empty:
-        open_indices = set(journal_df[journal_df["status"].isin(["SIGNAL", "PAPER_OPEN"])]["index_key"].tolist())
-        for idx_k in open_indices:
-            if idx_k not in spot_map and idx_k in INDICES:
-                try:
-                    sub_b = run_full_analysis(
-                        index_key=idx_k, ltf=ltf, htf=htf, data_mode=data_mode, selected_expiry=None,
-                        swing_len=swing_len, fvg_atr_ratio=fvg_atr_ratio, reset_cvd_daily=reset_cvd_daily,
-                        zone_tol_pct=zone_tol_pct, cache_bucket=j_bucket,
-                    )
-                    spot_map[idx_k] = sub_b["spot"]
-                    chain_map[idx_k] = sub_b["oc_res"].chain
-                except Exception:
-                    pass
+        open_mask = journal_df["status"].isin(["SIGNAL", "PAPER_OPEN"])
+        open_pairs = {
+            (str(r.get("index_key", "")), str(r.get("expiry") or "") or None)
+            for _, r in journal_df[open_mask].iterrows()
+        }
+        for idx_k, exp_k in open_pairs:
+            if idx_k not in INDICES:
+                continue
+            if idx_k in spot_map and (exp_k is None or (idx_k, exp_k) in chain_map):
+                continue
+            try:
+                sub_b = run_full_analysis(
+                    index_key=idx_k, ltf=ltf, htf=htf, data_mode=data_mode, selected_expiry=exp_k,
+                    swing_len=swing_len, fvg_atr_ratio=fvg_atr_ratio, reset_cvd_daily=reset_cvd_daily,
+                    zone_tol_pct=zone_tol_pct, cache_bucket=j_bucket,
+                )
+                spot_map[idx_k] = sub_b["spot"]
+                chain_map[idx_k] = sub_b["oc_res"].chain
+                if sub_b["oc_res"].expiry:
+                    chain_map[(idx_k, sub_b["oc_res"].expiry)] = sub_b["oc_res"].chain
+            except Exception:
+                pass
         j_tg_sender = (
             (
                 lambda txt: send_telegram_message(
@@ -1009,6 +1067,7 @@ with tab4:
             if enable_telegram
             else None
         )
+        resolve_open_signals(DB, spot_map, chain_map)
         j_events = manage_open_trades(
             db=DB,
             spot_map=spot_map,
@@ -1039,9 +1098,10 @@ with tab4:
     if not journal_df.empty:
         display_cols = [
             c for c in [
-                "id", "created_at", "index_key", "timeframe", "action", "bias", "score",
+                "id", "created_at", "index_key", "expiry", "timeframe", "action", "bias", "score",
                 "spot_entry", "live_spot", "entry_zone", "stop_loss", "target", "target_2", "risk_reward",
-                "option_contract", "lots", "option_entry_price", "live_opt_ltp", "option_exit_price",
+                "option_contract", "lots", "lot_size", "qty", "option_entry_price", "live_opt_ltp",
+                "prem_chg_pts", "prem_chg_pct", "option_exit_price",
                 "est_charges", "live_net_pnl", "status", "notes",
             ] if c in journal_df.columns
         ]
@@ -1053,6 +1113,8 @@ with tab4:
             edit_id = st.selectbox("Trade ID", options=journal_df["id"].tolist())
         row_match = journal_df[journal_df["id"] == edit_id].iloc[0]
         live_ltp_default = float(row_match.get("live_opt_ltp") or row_match.get("option_entry_price") or 0.0)
+        row_lot = int(row_match.get("lot_size") or 0) if pd.notna(row_match.get("lot_size")) else 0
+        eff_row_lot = row_lot if row_lot > 0 else get_effective_lot_size(str(row_match["index_key"]), str(row_match.get("expiry") or "") or None)
         with u2:
             new_status = st.selectbox("Outcome", options=["PAPER_OPEN", "TARGET_HIT", "SL_HIT", "CLOSED"])
         with u3:
@@ -1062,7 +1124,7 @@ with tab4:
         with u5:
             st.write("")
             if st.button("Save Outcome", width="stretch"):
-                qty = int(row_match["lots"] or 1) * INDICES.get(row_match["index_key"], cfg).lot_size
+                qty = int(row_match["lots"] or 1) * eff_row_lot
                 entry_px = float(row_match["option_entry_price"] or 0.0)
                 chg = estimate_fno_charges(entry_px, exit_opt_px, qty) if exit_opt_px > 0 and entry_px > 0 else 0.0
                 calc_pnl = ((exit_opt_px - entry_px) * qty - chg) if exit_opt_px > 0 and entry_px > 0 else 0.0
@@ -1087,7 +1149,7 @@ with tab4:
         with u6:
             st.write("")
             if st.button("⚡ Close @ Live LTP", width="stretch"):
-                qty = int(row_match["lots"] or 1) * INDICES.get(row_match["index_key"], cfg).lot_size
+                qty = int(row_match["lots"] or 1) * eff_row_lot
                 entry_px = float(row_match["option_entry_price"] or 0.0)
                 chg = estimate_fno_charges(entry_px, live_ltp_default, qty) if live_ltp_default > 0 and entry_px > 0 else 0.0
                 calc_pnl = ((live_ltp_default - entry_px) * qty - chg) if live_ltp_default > 0 and entry_px > 0 else 0.0
@@ -1466,6 +1528,73 @@ if tab_admin is not None:
                 st.session_state["admin_nonce"] += 1
 
         insights = DB.get_admin_insights(limit=300)
+        pnl_sum = insights.get("pnl_summary", {})
+        st.markdown("### 💹 Trading & P&L Performance Analytics")
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("Closed Net P&L", f"₹{pnl_sum.get('total_pnl', 0.0):+,.0f}", f"Today: ₹{pnl_sum.get('today_pnl', 0.0):+,.0f}")
+        p2.metric("Win Rate", f"{pnl_sum.get('win_rate', 0.0):.1f}%", f"{pnl_sum.get('wins', 0)}W / {pnl_sum.get('losses', 0)}L")
+        p3.metric("Profit Factor", f"{pnl_sum.get('profit_factor', 0.0):.2f}", f"Avg Trade: ₹{pnl_sum.get('avg_pnl', 0.0):+,.0f}")
+        p4.metric("Max Drawdown", f"-₹{pnl_sum.get('max_drawdown', 0.0):,.0f}", f"Open Trades: {pnl_sum.get('open_paper_trades', 0)} | Signals: {pnl_sum.get('active_signals', 0)}")
+
+        p5, p6, p7, p8 = st.columns(4)
+        p5.metric("Closed Trades", pnl_sum.get("closed_trades", 0))
+        p6.metric("Best Trade", f"₹{pnl_sum.get('best_trade', 0.0):+,.0f}")
+        p7.metric("Worst Trade", f"₹{pnl_sum.get('worst_trade', 0.0):+,.0f}")
+        p8.metric("Total Journal Records", pnl_sum.get("total_records", 0))
+
+        eq_df = insights.get("equity_curve", pd.DataFrame())
+        if not eq_df.empty:
+            fig_eq = go.Figure()
+            fig_eq.add_trace(
+                go.Scatter(
+                    x=list(range(1, len(eq_df) + 1)),
+                    y=eq_df["cum_pnl"],
+                    mode="lines+markers",
+                    name="Cumulative Net P&L (₹)",
+                    line=dict(color="#26a69a", width=2.5),
+                    fill="tozeroy",
+                    fillcolor="rgba(38,166,154,0.15)",
+                )
+            )
+            fig_eq.add_trace(
+                go.Bar(
+                    x=list(range(1, len(eq_df) + 1)),
+                    y=eq_df["pnl_inr"],
+                    name="Per-Trade P&L (₹)",
+                    marker_color=["#26a69a" if v >= 0 else "#ef5350" for v in eq_df["pnl_inr"]],
+                    opacity=0.65,
+                )
+            )
+            fig_eq.update_layout(
+                template="plotly_dark",
+                paper_bgcolor="#0e1117",
+                plot_bgcolor="#0e1117",
+                height=340,
+                title="Admin Cumulative Net P&L Curve & Per-Trade Outcome (₹)",
+                xaxis_title="Closed Trade #",
+                yaxis_title="₹ INR",
+                margin=dict(l=12, r=12, t=40, b=20),
+            )
+            st.plotly_chart(fig_eq, width="stretch", theme=None)
+
+        by_idx = insights.get("pnl_by_index", pd.DataFrame())
+        by_stat = insights.get("pnl_by_status", pd.DataFrame())
+        c_pf1, c_pf2 = st.columns(2)
+        with c_pf1:
+            st.markdown("**Performance by Index**")
+            if not by_idx.empty:
+                st.dataframe(by_idx, width="stretch", hide_index=True)
+            else:
+                st.info("Close at least 1 trade to see per-index performance metrics.")
+        with c_pf2:
+            st.markdown("**Journal Breakdown by Status**")
+            if not by_stat.empty:
+                st.dataframe(by_stat, width="stretch", hide_index=True)
+            else:
+                st.info("No journal records yet.")
+
+        st.divider()
+        st.markdown("### 👥 User Access & Session Analytics")
         a1, a2, a3, a4 = st.columns(4)
         a1.metric("Total Unique Users", insights["total_unique_users"])
         a2.metric("Active Sessions Today", insights["active_sessions_today"])

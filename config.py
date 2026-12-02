@@ -1,7 +1,8 @@
 """Configuration for Indian indices, constituent stocks, timeframes, and analysis defaults."""
 
 from dataclasses import dataclass
-from typing import Dict, List
+from datetime import datetime
+from typing import Dict, List, Optional
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,8 @@ class IndexConfig:
     default_spot: float
 
 
+# Revised lot sizes per NSE Circular NSE/FAOP/70616 (effective Jan 2026 expiries)
+# and BSE Notice 20260930-58 (SENSEX 20 through Dec 2026, 25 from Jan 2027 expiries)
 INDICES: Dict[str, IndexConfig] = {
     "NIFTY": IndexConfig(
         key="NIFTY",
@@ -28,7 +31,7 @@ INDICES: Dict[str, IndexConfig] = {
         volume_proxy_symbol="NIFTYBEES.NS",
         nse_oc_symbol="NIFTY",
         strike_step=50,
-        lot_size=75,
+        lot_size=65,
         default_spot=25600.0,
     ),
     "BANKNIFTY": IndexConfig(
@@ -50,7 +53,7 @@ INDICES: Dict[str, IndexConfig] = {
         volume_proxy_symbol="NIFTYBEES.NS",
         nse_oc_symbol="FINNIFTY",
         strike_step=50,
-        lot_size=65,
+        lot_size=60,
         default_spot=28500.0,
     ),
     "MIDCPNIFTY": IndexConfig(
@@ -76,6 +79,23 @@ INDICES: Dict[str, IndexConfig] = {
         default_spot=83300.0,
     ),
 }
+
+
+def get_effective_lot_size(index_key: str, expiry: Optional[str] = None) -> int:
+    """Return active SEBI/exchange market lot size, handling BSE SENSEX Jan 2027 transition."""
+    cfg = INDICES.get(index_key)
+    if cfg is None:
+        return 1
+    if index_key == "SENSEX" and expiry:
+        for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d-%m-%Y"):
+            try:
+                exp_dt = datetime.strptime(expiry.strip(), fmt)
+                if exp_dt >= datetime(2027, 1, 1):
+                    return 25
+                break
+            except ValueError:
+                continue
+    return cfg.lot_size
 
 # Liquid heavyweight constituents driving each Indian index (Yahoo NSE symbols)
 INDEX_CONSTITUENTS: Dict[str, List[str]] = {

@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+import pandas as pd
+
 from analysis.cvd import CVDAnalysis
 from analysis.market_structure import MarketStructureResult
 from analysis.option_chain import OptionChainMetrics
@@ -70,6 +72,7 @@ def evaluate_confluence(
     oc_metrics: Optional[OptionChainMetrics] = None,
     zone_tolerance_pct: float = 0.15,
     index_key: str = "INDEX",
+    df: Optional[pd.DataFrame] = None,
 ) -> ConfluenceResult:
     """Score alignment across Market Structure, HTF Bias, S/R, FVG/OB/BB, CVD, and Option Chain."""
     checklist: List[ChecklistItem] = []
@@ -344,17 +347,47 @@ def evaluate_confluence(
             oc_metrics is not None
             and ((score < 0 and oc_metrics.near_atm_pcr_oi >= 1.25) or (score > 0 and oc_metrics.near_atm_pcr_oi <= 0.75))
         )
-        poor_rr = risk_reward is not None and risk_reward < 1.2
+        is_choch_reversal = (
+            ltf_structure.last_event is not None and ltf_structure.last_event.event_type == "CHoCH"
+        )
+        htf_opposing = (
+            htf_structure is not None
+            and ((score > 0 and htf_structure.trend == "BEARISH") or (score < 0 and htf_structure.trend == "BULLISH"))
+            and not is_choch_reversal
+        )
+
+        # Require candle reaction/momentum confirmation when OHLCV df is supplied
+        candle_ok = True
+        if df is not None and len(df) >= 2:
+            last_bar = df.iloc[-1]
+            prev_bar = df.iloc[-2]
+            o = float(last_bar["open"])
+            h = float(last_bar["high"])
+            l = float(last_bar["low"])
+            c = float(last_bar["close"])
+            pc = float(prev_bar["close"])
+            upper_wick = h - max(o, c)
+            lower_wick = min(o, c) - l
+            if score > 0:
+                candle_ok = (c > o) or (c > pc) or (lower_wick > upper_wick * 1.25)
+            else:
+                candle_ok = (c < o) or (c < pc) or (upper_wick > lower_wick * 1.25)
+
+        poor_rr = risk_reward is not None and risk_reward < 1.5
         if not in_entry_window:
             trigger_notes.append(f"Spot is {entry_dist_pct:.2f}% away from entry zone (wait for pullback, don't chase)")
+        if htf_opposing:
+            trigger_notes.append(f"HTF ({htf_structure.trend}) opposes direction without CHoCH reversal")
+        if not candle_ok:
+            trigger_notes.append("Waiting for confirming rejection/momentum candle in setup direction")
         if has_opposing_div:
             trigger_notes.append(f"Opposing {cvd.divergence} warning (buyers/sellers absorbing)")
         if has_opposing_near_pcr:
             trigger_notes.append(f"Opposing Near-ATM PCR ({oc_metrics.near_atm_pcr_oi:.2f}) defending spot")
         if poor_rr:
-            trigger_notes.append(f"Risk:Reward ({risk_reward:.2f}R) is below 1.2R")
+            trigger_notes.append(f"Risk:Reward ({risk_reward:.2f}R) is below 1.5R minimum")
 
-        trigger_ready = in_entry_window and not has_opposing_div and not poor_rr
+        trigger_ready = in_entry_window and not htf_opposing and candle_ok and not has_opposing_div and not poor_rr
 
     trigger_status_note = "; ".join(trigger_notes) if trigger_notes else (
         "Price is inside entry zone with clean confirmation" if trigger_ready else ""

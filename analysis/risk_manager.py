@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Optional
 
-from config import INDICES
+from config import get_effective_lot_size
 
 
 @dataclass
@@ -59,10 +59,10 @@ def compute_risk_plan(
     option_ltp: float,
     assumed_delta: float = 0.50,
     min_option_sl_pts: float = 12.0,
+    expiry: Optional[str] = None,
 ) -> RiskPlan:
     """Calculate safe lot count and check daily drawdown guardrail."""
-    cfg = INDICES[index_key]
-    lot_size = cfg.lot_size
+    lot_size = get_effective_lot_size(index_key, expiry=expiry)
 
     max_risk_inr = round(capital_inr * (risk_per_trade_pct / 100.0), 2)
     daily_loss_limit_inr = round(capital_inr * (daily_max_loss_pct / 100.0), 2)

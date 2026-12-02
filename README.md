@@ -32,16 +32,18 @@ A production-ready Python + Streamlit analytical command center built for Indian
   4. **Key S/R proximity** (`±10`)
   5. **CVD Flow & Divergence** (`±15`)
   6. **Option Chain PCR & OI positioning** (`±15`)
-- **Execution Discipline Gating**: A strong directional score (`±45` default threshold) stays `WAIT (PULLBACK)` unless price is inside the valid entry window (`<= zone_tolerance_pct`), there is no opposing CVD divergence, and Target 1 offers at least `1.2R`.
+- **Execution Discipline Gating**: A strong directional score (`±50` default threshold) stays `WAIT (PULLBACK)` unless price is inside the valid entry window (`<= zone_tolerance_pct`), HTF bias aligns (unless LTF prints a `CHoCH` reversal), the closing candle shows confirmation pressure, there is no opposing CVD divergence, and Target 1 offers at least `1.5R`. Additionally, only **one active setup/trade per index** can trigger at a time until resolved.
 
-### 4. Risk Management, Backtesting & Trade Journal
-- **Risk & Position Sizer** ([analysis/risk_manager.py](./analysis/risk_manager.py)): Computes safe lot count from capital, `Risk / Trade (%)`, hard spot invalidation distance (`0.50` assumed ATM delta), **Indian F&O transaction cost estimates** (brokerage, STT, NSE txn, SEBI, stamp duty, GST), and daily max drawdown halt protection.
+### 4. Risk Management, Progressive Trailing SL, Backtesting & Trade Journal
+- **Revised SEBI/NSE/BSE Lot Sizes & Risk Sizer** ([config.py](./config.py), [analysis/risk_manager.py](./analysis/risk_manager.py)): Enforces current market lot sizes (`NIFTY: 65`, `BANKNIFTY: 30`, `FINNIFTY: 60`, `MIDCPNIFTY: 120`, `SENSEX: 20` through Dec 2026 / `25` from Jan 2027 expiries via `get_effective_lot_size()`), **Indian F&O transaction cost estimates** (brokerage, STT, NSE txn, SEBI, stamp duty, GST), and daily max drawdown halt protection.
+- **Automated Trade Lifecycle & Logical Trailing SL** ([analysis/trade_manager.py](./analysis/trade_manager.py)): Progressively protects capital (`50%` risk cut at `50%` T1 move, `Breakeven` shield at `75%` T1, `+25%` profit lock on Target 1 hit, full `T1` lock at `50%` T1→T2), auto-closes on SL / Target 2 / `15:20 IST` EOD, and sends deduplicated 5-minute Telegram updates with full Gross/Net P&L and charges.
 - **Walk-Forward Backtester** ([analysis/backtester.py](./analysis/backtester.py)): Tests the SMC + S/R + CVD strategy bar-by-bar without lookahead bias.
-- **Dual-Backend Storage** ([storage.py](./storage.py)): Uses **PostgreSQL** (`DATABASE_URL`, auto-handling special characters like `@` in passwords and Supabase Pooler `prepare_threshold=None`) with automatic fallback to local **SQLite** ([trading_data.db](./trading_data.db)). Persists 4 tables:
-  - `trade_journal`
+- **Dual-Backend Storage** ([storage.py](./storage.py)): Uses **PostgreSQL** (`DATABASE_URL`, all timestamps standardized to **IST** `Asia/Kolkata`) with automatic fallback to local **SQLite** ([trading_data.db](./trading_data.db)). Persists 5 tables:
+  - `trade_journal` (stores `expiry`, `lot_size`, `t1_hit`, `pnl_inr`, and live `prem_chg_pts` / `prem_chg_pct` enrichment)
   - `oi_snapshots`
   - `user_sessions`
   - `user_activity_logs`
+  - `telegram_notifications` (DB-backed cross-session alert deduplication)
 
 ### 5. Pre-Market & Post-15:40 Global Briefs + Telegram Alerts
 - **Global Cues Engine** ([analysis/premarket.py](./analysis/premarket.py), [premarket_job.py](./premarket_job.py)): Tracks **GIFT Nifty**, **S&P 500 (`ES=F`)**, **Nasdaq 100 (`NQ=F`)**, **Dow (`YM=F`)**, **US VIX (`^VIX`)**, **Brent Crude (`BZ=F`)**, **USD/INR (`INR=X`)**, **Nikkei 225 (`^N225`)**, and **Hang Seng (`^HSI`)**, paired with NIFTY PDH/PDL/PWH/PWL, Call/Put OI walls, and SMC key levels.
@@ -68,7 +70,7 @@ A production-ready Python + Streamlit analytical command center built for Indian
 | `🧭 All-Index Scanner` | Parallel bias/score/trigger scanner across `NIFTY`, `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`, `SENSEX` + NSE movers & OI spurts |
 | `🌍 Pre-Market & US Futures` | Live GIFT Nifty gap check, US index futures, macro cues, and Telegram brief preview/dispatch |
 | `📘 Production, Auth & Cloud Guide` | In-app setup checklist for Supabase, Broker APIs, Google OAuth, and GitHub Actions |
-| `👑 Admin Insights` *(Admin only)* | Unique users, DAU/session charts, signed-in user summary, recent sessions, and exportable activity audit CSV |
+| `👑 Admin Insights` *(Admin only)* | Trading & P&L performance dashboard (equity curve, win rate, profit factor, max drawdown, per-index/status breakdown) + unique users, DAU charts, sessions, and activity audit CSV |
 
 ---
 
@@ -92,7 +94,8 @@ Trading/
 │   ├── risk_manager.py         # Lot sizing, Indian F&O charges estimator, daily drawdown halt
 │   ├── backtester.py           # Walk-forward strategy backtester
 │   ├── movers.py               # NSE gainers/losers & constituent breadth
-│   └── premarket.py            # GIFT Nifty, US Futures, VIX, Crude, Asian cues & brief builder
+│   ├── premarket.py            # GIFT Nifty, US Futures, VIX, Crude, Asian cues & brief builder
+│   └── trade_manager.py        # Progressive Trailing SL, SL/T2/EOD auto-close & 5m Telegram updates
 ├── data/
 │   ├── base.py                 # Common OHLCV & OptionChain dataclasses
 │   ├── yahoo_provider.py       # Yahoo Finance intraday/daily data + ETF volume fallback
@@ -102,7 +105,7 @@ Trading/
 │   └── demo_data.py            # Deterministic offline/weekend fallback dataset
 ├── ui/
 │   └── charts.py               # Plotly chart builders (OHLCV + SMC/OI overlays + CVD)
-├── tests/                      # Unit & integration test suite (24 tests)
+├── tests/                      # Unit & integration test suite (30 tests)
 ├── .github/workflows/
 │   └── premarket_brief.yml     # Mon–Fri automated Telegram briefs (07:45, 15:45, 19:30 IST)
 ├── .streamlit/

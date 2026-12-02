@@ -5,6 +5,7 @@ from pathlib import Path
 import pandas as pd
 
 from analysis.risk_manager import compute_risk_plan, estimate_fno_charges
+from config import INDICES, get_effective_lot_size
 from storage import TradingStorage, _normalize_pg_url, enrich_journal_with_live_prices
 
 
@@ -74,12 +75,16 @@ def test_risk_plan_and_daily_loss_halt():
         option_ltp=120.0,
     )
     assert plan.recommended_lots >= 1
+    assert plan.lot_size == 65
+    assert INDICES["FINNIFTY"].lot_size == 60
+    assert get_effective_lot_size("SENSEX", "24-Dec-2026") == 20
+    assert get_effective_lot_size("SENSEX", "07-Jan-2027") == 25
     assert plan.trading_halted is True
-    assert estimate_fno_charges(120.0, 140.0, 75) > 40.0
+    assert estimate_fno_charges(120.0, 140.0, 65) > 40.0
 
 
 def test_enrich_journal_live_pnl(tmp_path: Path):
-    db = TradingStorage(db_path=tmp_path / "live_test.db")
+    db = TradingStorage(db_path=tmp_path / "live_test.db", database_url="")
     db.record_signal(
         bar_key="NIFTY|5m|2026-12-02 11:00|BEAR",
         index_key="NIFTY",
@@ -97,16 +102,23 @@ def test_enrich_journal_live_pnl(tmp_path: Path):
         action="BUY PE",
         target_2=25450.0,
         risk_reward=2.5,
+        expiry="08-Dec-2026",
+        lot_size=65,
     )
     jdf = db.get_journal()
     chain = pd.DataFrame([{"strike": 25600.0, "ce_ltp": 95.0, "pe_ltp": 130.0}])
-    enriched = enrich_journal_with_live_prices(jdf, {"NIFTY": 25560.0}, {"NIFTY": chain})
+    enriched = enrich_journal_with_live_prices(jdf, {"NIFTY": 25560.0}, {("NIFTY", "08-Dec-2026"): chain})
     assert enriched.iloc[0]["live_spot"] == 25560.0
     assert enriched.iloc[0]["live_opt_ltp"] == 130.0
-    # (130 - 100) * 75 = +2250 gross minus charges > +2000 net
-    assert enriched.iloc[0]["live_net_pnl"] > 2000.0
+    assert enriched.iloc[0]["lot_size"] == 65
+    assert enriched.iloc[0]["qty"] == 65
+    assert enriched.iloc[0]["prem_chg_pts"] == 30.0
+    assert enriched.iloc[0]["prem_chg_pct"] == 30.0
+    # (130 - 100) * 65 = +1950 gross minus charges > +1800 net
+    assert enriched.iloc[0]["live_net_pnl"] > 1800.0
     assert enriched.iloc[0]["action"] == "BUY PE"
     assert enriched.iloc[0]["target_2"] == 25450.0
+    assert db.has_active_setup_or_trade("NIFTY", "BEARISH") == "ACTIVE_TRADE"
 
 
 def test_postgres_unreachable_falls_back_to_sqlite(tmp_path: Path):

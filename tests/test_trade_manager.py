@@ -116,27 +116,41 @@ def test_open_trade_5min_updates_t1_trail_and_t2_close(tmp_path: Path):
     assert evs_dup == []
     assert len(sent) == 2
 
-    # 4. Cross Target 1 (25560) -> trails SL to Breakeven (25500) & sends 1 milestone alert
-    chain_t1 = pd.DataFrame([{"strike": 25500.0, "ce_ltp": 155.0, "pe_ltp": 75.0}])
-    evs_t1 = manage_open_trades(db, {"NIFTY": 25565.0}, {"NIFTY": chain_t1}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=7))
-    assert len(evs_t1) == 1 and evs_t1[0].event_type == "T1_TRAIL"
-    updated_row = db.get_trade_by_bar_key("MANUAL|NIFTY|5m|1")
-    assert updated_row["stop_loss"] == 25500.0
-    assert updated_row["t1_hit"] == 1
+    # 4. At 50% move to T1 (25530) -> cuts SL risk in half (25480.0)
+    chain_half = pd.DataFrame([{"strike": 25500.0, "ce_ltp": 140.0, "pe_ltp": 88.0}])
+    evs_half = manage_open_trades(db, {"NIFTY": 25532.0}, {"NIFTY": chain_half}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=6))
+    assert len(evs_half) == 1 and evs_half[0].event_type == "TRAIL_HALF"
+    assert db.get_trade_by_bar_key("MANUAL|NIFTY|5m|1")["stop_loss"] == 25480.0
     assert len(sent) == 3
 
-    # 5. Cross Target 2 (25620) -> auto-closes as TARGET_HIT & sends 1 Exit alert
+    # 5. At 75% move to T1 (25545+) -> trails SL to Breakeven Shield (>= 25500)
+    chain_be = pd.DataFrame([{"strike": 25500.0, "ce_ltp": 148.0, "pe_ltp": 82.0}])
+    evs_be = manage_open_trades(db, {"NIFTY": 25548.0}, {"NIFTY": chain_be}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=7))
+    assert len(evs_be) == 1 and evs_be[0].event_type == "TRAIL_BE"
+    assert db.get_trade_by_bar_key("MANUAL|NIFTY|5m|1")["stop_loss"] >= 25500.0
+    assert len(sent) == 4
+
+    # 6. Cross Target 1 (25560) -> trails SL to lock profit (25515.0) & marks t1_hit=1
+    chain_t1 = pd.DataFrame([{"strike": 25500.0, "ce_ltp": 155.0, "pe_ltp": 75.0}])
+    evs_t1 = manage_open_trades(db, {"NIFTY": 25565.0}, {"NIFTY": chain_t1}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=8))
+    assert len(evs_t1) == 1 and evs_t1[0].event_type == "T1"
+    updated_row = db.get_trade_by_bar_key("MANUAL|NIFTY|5m|1")
+    assert updated_row["stop_loss"] == 25515.0
+    assert updated_row["t1_hit"] == 1
+    assert len(sent) == 5
+
+    # 7. Cross Target 2 (25620) -> auto-closes as TARGET_HIT & sends 1 Exit alert
     chain_t2 = pd.DataFrame([{"strike": 25500.0, "ce_ltp": 190.0, "pe_ltp": 55.0}])
     evs_t2 = manage_open_trades(db, {"NIFTY": 25625.0}, {"NIFTY": chain_t2}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=9))
     assert len(evs_t2) == 1 and evs_t2[0].event_type == "TARGET_HIT"
     closed_row = db.get_trade_by_bar_key("MANUAL|NIFTY|5m|1")
     assert closed_row["status"] == "TARGET_HIT"
     assert closed_row["pnl_inr"] > 4000.0
-    assert len(sent) == 4
+    assert len(sent) == 6
 
-    # 6. No more updates once closed
+    # 8. No more updates once closed
     assert manage_open_trades(db, {"NIFTY": 25630.0}, {"NIFTY": chain_t2}, send_fn=fake_send, now_ist=mkt_base + timedelta(minutes=15)) == []
-    assert len(sent) == 4
+    assert len(sent) == 6
 
 
 def test_open_trade_sl_auto_close(tmp_path: Path):

@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from analysis.risk_manager import estimate_fno_charges
-from config import INDICES, IST_TIMEZONE
+from config import INDICES, IST_TIMEZONE, get_effective_lot_size
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "trading_data.db"
 
@@ -146,6 +146,8 @@ class TradingStorage:
                         target_2 {real_col},
                         risk_reward {real_col},
                         lots INTEGER DEFAULT 1,
+                        lot_size INTEGER DEFAULT 0,
+                        expiry TEXT DEFAULT '',
                         option_contract TEXT,
                         option_entry_price {real_col} DEFAULT 0,
                         option_exit_price {real_col} DEFAULT 0,
@@ -224,6 +226,8 @@ class TradingStorage:
                     ("action", "TEXT DEFAULT ''"),
                     ("target_2", f"{real_col}"),
                     ("risk_reward", f"{real_col}"),
+                    ("lot_size", "INTEGER DEFAULT 0"),
+                    ("expiry", "TEXT DEFAULT ''"),
                     ("t1_hit", "INTEGER DEFAULT 0"),
                     ("last_update_at", "TEXT DEFAULT ''"),
                     ("last_notified_spot", f"{real_col} DEFAULT 0"),
@@ -261,11 +265,14 @@ class TradingStorage:
         action: str = "",
         target_2: Optional[float] = None,
         risk_reward: Optional[float] = None,
+        expiry: str = "",
+        lot_size: Optional[int] = None,
     ) -> bool:
         """Insert a signal or paper trade once per unique bar_key. Returns True if inserted."""
         now = _now_ist()
         direction = "BULLISH" if score >= 0 else "BEARISH"
         act = action or ("BUY CE" if score >= 0 else "BUY PE")
+        eff_lot = int(lot_size) if (lot_size and lot_size > 0) else get_effective_lot_size(index_key, expiry)
         params = (
             now.strftime("%Y-%m-%d %H:%M:%S"),
             now.strftime("%Y-%m-%d"),
@@ -283,6 +290,8 @@ class TradingStorage:
             round(float(target_2), 2) if target_2 is not None else None,
             round(float(risk_reward), 2) if risk_reward is not None else None,
             int(lots),
+            eff_lot,
+            str(expiry or ""),
             option_contract,
             round(float(option_entry_price), 2),
             status,
@@ -293,9 +302,9 @@ class TradingStorage:
                 INSERT INTO trade_journal (
                     created_at, trade_date, bar_key, index_key, timeframe,
                     direction, bias, score, action, spot_entry, entry_zone,
-                    stop_loss, target, target_2, risk_reward, lots, option_contract,
-                    option_entry_price, status, notes
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    stop_loss, target, target_2, risk_reward, lots, lot_size, expiry,
+                    option_contract, option_entry_price, status, notes
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (bar_key) DO NOTHING
             """
         else:
@@ -303,9 +312,9 @@ class TradingStorage:
                 INSERT OR IGNORE INTO trade_journal (
                     created_at, trade_date, bar_key, index_key, timeframe,
                     direction, bias, score, action, spot_entry, entry_zone,
-                    stop_loss, target, target_2, risk_reward, lots, option_contract,
-                    option_entry_price, status, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stop_loss, target, target_2, risk_reward, lots, lot_size, expiry,
+                    option_contract, option_entry_price, status, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
         with self._connect() as conn:
             cur = conn.cursor() if self.is_postgres else conn.execute(sql, params)
@@ -374,6 +383,61 @@ class TradingStorage:
                     rows = cur.fetchall()
                 return pd.DataFrame(rows)
             return pd.read_sql_query(sql, conn)
+
+    def get_open_signals(self) -> pd.DataFrame:
+        """Return active unresolved SIGNAL rows."""
+        sql = "SELECT * FROM trade_journal WHERE status = 'SIGNAL' ORDER BY id ASC"
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+                    rows = cur.fetchall()
+                return pd.DataFrame(rows)
+            return pd.read_sql_query(sql, conn)
+
+    def has_active_setup_or_trade(
+        self,
+        index_key: str,
+        direction: Optional[str] = None,
+        signal_cooldown_minutes: int = 60,
+        now_dt: Optional[datetime] = None,
+    ) -> Optional[str]:
+        """Enforce max 1 active setup/trade per index: returns 'ACTIVE_TRADE' or 'ACTIVE_SIGNAL' if locked."""
+        now = now_dt or _now_ist()
+        sql_open = self._ph(
+            "SELECT id FROM trade_journal WHERE status = 'PAPER_OPEN' AND index_key = ? LIMIT 1"
+        )
+        sql_sig = self._ph(
+            """
+            SELECT created_at, direction FROM trade_journal
+            WHERE status = 'SIGNAL' AND index_key = ?
+            ORDER BY id DESC LIMIT 5
+            """
+        )
+        with self._connect() as conn:
+            if self.is_postgres:
+                with conn.cursor() as cur:
+                    cur.execute(sql_open, (index_key,))
+                    if cur.fetchone() is not None:
+                        return "ACTIVE_TRADE"
+                    cur.execute(sql_sig, (index_key,))
+                    sig_rows = cur.fetchall()
+            else:
+                if conn.execute(sql_open, (index_key,)).fetchone() is not None:
+                    return "ACTIVE_TRADE"
+                sig_rows = conn.execute(sql_sig, (index_key,)).fetchall()
+
+        for srow in sig_rows:
+            s_dir = str(srow["direction"] or "")
+            if direction and s_dir != direction:
+                continue
+            try:
+                created_dt = datetime.strptime(str(srow["created_at"]), "%Y-%m-%d %H:%M:%S")
+                if (now - created_dt).total_seconds() < signal_cooldown_minutes * 60:
+                    return "ACTIVE_SIGNAL"
+            except Exception:
+                continue
+        return None
 
     def has_recent_open_paper_trade(
         self,
@@ -717,7 +781,7 @@ class TradingStorage:
             conn.commit()
 
     def get_admin_insights(self, limit: int = 200) -> Dict[str, Any]:
-        """Return user analytics, session history, DAU counts, and activity audit logs."""
+        """Return user analytics, session history, DAU counts, audit logs, and P&L/trade performance."""
         today_str = _now_ist().strftime("%Y-%m-%d")
         with self._connect() as conn:
             if self.is_postgres:
@@ -726,6 +790,8 @@ class TradingStorage:
                     sess_df = pd.DataFrame(cur.fetchall())
                     cur.execute("SELECT * FROM user_activity_logs ORDER BY id DESC LIMIT %s", (int(limit),))
                     act_df = pd.DataFrame(cur.fetchall())
+                    cur.execute("SELECT * FROM trade_journal ORDER BY id ASC LIMIT 1000")
+                    trades_df = pd.DataFrame(cur.fetchall())
             else:
                 sess_df = pd.read_sql_query(
                     "SELECT * FROM user_sessions ORDER BY last_seen_at DESC LIMIT ?", conn, params=(int(limit),)
@@ -733,6 +799,93 @@ class TradingStorage:
                 act_df = pd.read_sql_query(
                     "SELECT * FROM user_activity_logs ORDER BY id DESC LIMIT ?", conn, params=(int(limit),)
                 )
+                trades_df = pd.read_sql_query(
+                    "SELECT * FROM trade_journal ORDER BY id ASC LIMIT 1000", conn
+                )
+
+        # Trading & P&L Performance Analytics
+        pnl_summary: Dict[str, Any] = {
+            "total_records": int(len(trades_df)),
+            "open_paper_trades": 0,
+            "active_signals": 0,
+            "closed_trades": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "total_pnl": 0.0,
+            "today_pnl": 0.0,
+            "avg_pnl": 0.0,
+            "best_trade": 0.0,
+            "worst_trade": 0.0,
+            "max_drawdown": 0.0,
+        }
+        equity_curve = pd.DataFrame()
+        pnl_by_index = pd.DataFrame()
+        pnl_by_status = pd.DataFrame()
+        if not trades_df.empty:
+            trades_df["pnl_inr"] = pd.to_numeric(trades_df["pnl_inr"], errors="coerce").fillna(0.0)
+            pnl_summary["open_paper_trades"] = int((trades_df["status"] == "PAPER_OPEN").sum())
+            pnl_summary["active_signals"] = int((trades_df["status"] == "SIGNAL").sum())
+            pnl_by_status = (
+                trades_df.groupby("status", as_index=False)
+                .agg(count=("id", "count"), total_pnl=("pnl_inr", "sum"))
+                .sort_values("count", ascending=False)
+                .reset_index(drop=True)
+            )
+            pnl_by_status["total_pnl"] = pnl_by_status["total_pnl"].round(2)
+
+            closed_df = trades_df[trades_df["status"].isin(["TARGET_HIT", "SL_HIT", "CLOSED"])].copy()
+            if not closed_df.empty:
+                closed_df["cum_pnl"] = closed_df["pnl_inr"].cumsum().round(2)
+                closed_df["peak"] = closed_df["cum_pnl"].cummax()
+                closed_df["drawdown"] = (closed_df["cum_pnl"] - closed_df["peak"]).round(2)
+
+                gross_wins = float(closed_df[closed_df["pnl_inr"] > 0]["pnl_inr"].sum())
+                gross_losses = abs(float(closed_df[closed_df["pnl_inr"] < 0]["pnl_inr"].sum()))
+                win_cnt = int((closed_df["pnl_inr"] > 0).sum())
+                loss_cnt = int((closed_df["pnl_inr"] < 0).sum())
+                n_closed = len(closed_df)
+                today_closed = closed_df[closed_df["trade_date"] == today_str]
+
+                pnl_summary.update(
+                    {
+                        "closed_trades": n_closed,
+                        "wins": win_cnt,
+                        "losses": loss_cnt,
+                        "win_rate": round(win_cnt / n_closed * 100.0, 1),
+                        "profit_factor": round(gross_wins / gross_losses, 2)
+                        if gross_losses > 0
+                        else (99.0 if gross_wins > 0 else 0.0),
+                        "total_pnl": round(float(closed_df["pnl_inr"].sum()), 2),
+                        "today_pnl": round(float(today_closed["pnl_inr"].sum()), 2),
+                        "avg_pnl": round(float(closed_df["pnl_inr"].mean()), 2),
+                        "best_trade": round(float(closed_df["pnl_inr"].max()), 2),
+                        "worst_trade": round(float(closed_df["pnl_inr"].min()), 2),
+                        "max_drawdown": round(float(abs(closed_df["drawdown"].min())), 2),
+                    }
+                )
+                eq_cols = [
+                    c for c in ["id", "trade_date", "closed_at", "index_key", "option_contract", "status", "pnl_inr", "cum_pnl", "drawdown"]
+                    if c in closed_df.columns
+                ]
+                equity_curve = closed_df[eq_cols].reset_index(drop=True)
+
+                closed_df["is_win"] = (closed_df["pnl_inr"] > 0).astype(int)
+                pnl_by_index = (
+                    closed_df.groupby("index_key", as_index=False)
+                    .agg(
+                        trades=("id", "count"),
+                        wins=("is_win", "sum"),
+                        total_pnl=("pnl_inr", "sum"),
+                        avg_pnl=("pnl_inr", "mean"),
+                    )
+                    .sort_values("total_pnl", ascending=False)
+                    .reset_index(drop=True)
+                )
+                pnl_by_index["win_rate"] = (pnl_by_index["wins"] / pnl_by_index["trades"] * 100.0).round(1)
+                pnl_by_index["total_pnl"] = pnl_by_index["total_pnl"].round(2)
+                pnl_by_index["avg_pnl"] = pnl_by_index["avg_pnl"].round(2)
 
         if sess_df.empty:
             return {
@@ -744,6 +897,10 @@ class TradingStorage:
                 "recent_sessions": sess_df,
                 "recent_activity": act_df,
                 "daily_active_users": pd.DataFrame(),
+                "pnl_summary": pnl_summary,
+                "equity_curve": equity_curve,
+                "pnl_by_index": pnl_by_index,
+                "pnl_by_status": pnl_by_status,
             }
 
         users_summary = (
@@ -774,6 +931,10 @@ class TradingStorage:
             "recent_sessions": sess_df,
             "recent_activity": act_df,
             "daily_active_users": dau_df,
+            "pnl_summary": pnl_summary,
+            "equity_curve": equity_curve,
+            "pnl_by_index": pnl_by_index,
+            "pnl_by_status": pnl_by_status,
         }
 
 
@@ -803,44 +964,68 @@ def _lookup_live_option_ltp(contract: str, oc_chain: Optional[pd.DataFrame]) -> 
 def enrich_journal_with_live_prices(
     journal_df: pd.DataFrame,
     spot_map: Dict[str, float],
-    chain_map: Dict[str, pd.DataFrame],
+    chain_map: Dict[Any, pd.DataFrame],
 ) -> pd.DataFrame:
-    """Attach live Spot, live Option LTP, Charges, and Unrealized/Realized Net P&L to journal rows."""
+    """Attach live Spot, live Option LTP, Premium Change, Charges, and Net P&L to journal rows."""
     if journal_df.empty:
         return journal_df
 
     df = journal_df.copy()
     live_spots = []
     live_ltps = []
+    prem_chg_pts_list = []
+    prem_chg_pct_list = []
+    lot_sizes = []
+    qtys = []
     charges_list = []
     live_pnls = []
 
     for _, row in df.iterrows():
         idx_k = str(row.get("index_key", ""))
+        expiry = str(row.get("expiry") or "")
         status = str(row.get("status", ""))
         lots = int(row.get("lots") or 1)
-        qty = lots * INDICES[idx_k].lot_size if idx_k in INDICES else lots
+        stored_lot = int(row.get("lot_size") or 0) if pd.notna(row.get("lot_size")) else 0
+        eff_lot = stored_lot if stored_lot > 0 else get_effective_lot_size(idx_k, expiry or None)
+        qty = lots * eff_lot
+        lot_sizes.append(eff_lot)
+        qtys.append(qty)
+
         entry_px = float(row.get("option_entry_price") or 0.0)
         exit_px = float(row.get("option_exit_price") or 0.0)
         cur_spot = spot_map.get(idx_k)
         live_spots.append(round(cur_spot, 2) if cur_spot is not None else None)
 
-        live_ltp = _lookup_live_option_ltp(str(row.get("option_contract", "")), chain_map.get(idx_k))
+        chain = chain_map.get((idx_k, expiry)) if (expiry and (idx_k, expiry) in chain_map) else chain_map.get(idx_k)
+        live_ltp = _lookup_live_option_ltp(str(row.get("option_contract", "")), chain)
         if status in ("SIGNAL", "PAPER_OPEN"):
             mark_px = live_ltp if live_ltp is not None else entry_px
+            chg_pts = round(live_ltp - entry_px, 2) if (entry_px > 0 and live_ltp is not None) else 0.0
+            chg_pct = round(chg_pts / entry_px * 100.0, 2) if (entry_px > 0 and live_ltp is not None) else 0.0
             chg = estimate_fno_charges(entry_px, mark_px, qty) if entry_px > 0 else 0.0
-            unrealized = ((mark_px - entry_px) * qty - chg) if (entry_px > 0 and live_ltp is not None) else 0.0
+            unrealized = (chg_pts * qty - chg) if (entry_px > 0 and live_ltp is not None) else 0.0
             live_ltps.append(round(live_ltp, 2) if live_ltp is not None else None)
+            prem_chg_pts_list.append(chg_pts)
+            prem_chg_pct_list.append(chg_pct)
             charges_list.append(round(chg, 2))
             live_pnls.append(round(unrealized, 2))
         else:
+            ref_exit = exit_px if exit_px > 0 else (live_ltp or 0.0)
+            chg_pts = round(ref_exit - entry_px, 2) if (entry_px > 0 and ref_exit > 0) else 0.0
+            chg_pct = round(chg_pts / entry_px * 100.0, 2) if (entry_px > 0 and ref_exit > 0) else 0.0
             chg = estimate_fno_charges(entry_px, exit_px, qty) if (entry_px > 0 and exit_px > 0) else 0.0
             live_ltps.append(round(live_ltp, 2) if live_ltp is not None else None)
+            prem_chg_pts_list.append(chg_pts)
+            prem_chg_pct_list.append(chg_pct)
             charges_list.append(round(chg, 2))
             live_pnls.append(round(float(row.get("pnl_inr") or 0.0), 2))
 
+    df["lot_size"] = lot_sizes
+    df["qty"] = qtys
     df["live_spot"] = live_spots
     df["live_opt_ltp"] = live_ltps
+    df["prem_chg_pts"] = prem_chg_pts_list
+    df["prem_chg_pct"] = prem_chg_pct_list
     df["est_charges"] = charges_list
     df["live_net_pnl"] = live_pnls
     return df

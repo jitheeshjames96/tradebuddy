@@ -37,15 +37,15 @@ Before logging a paper trade or placing a real order, confirm all **5 checkpoint
 1. **Confluence Bias & Score (`-100` to `+100`)**:
    - Look for `|score| >= 45` (`STRONG BULLISH` / `STRONG BEARISH`), backed by alignment across LTF Market Structure (`±20`), HTF Bias (`±15`), SMC Zones (`±25`), Key S/R (`±10`), CVD (`±15`), and Option Chain PCR (`±15`).
 2. **Entry Window Gate (`Action` Banner)**:
-   - `BUY CE` / `BUY PE`: Spot is inside the nearest unmitigated `FVG` / `OB` / `Breaker` / Key S/R entry zone, `R:R >= 1.2`, and there is **no opposing CVD divergence**.
-   - `WAIT (PULLBACK)`: Directional bias exists, but spot has moved away from the zone (`> zone_tolerance_pct`), `R:R < 1.2`, or opposing absorption divergence is flagged. **Do not enter manually.**
+   - `BUY CE` / `BUY PE`: Spot is inside the nearest unmitigated `FVG` / `OB` / `Breaker` / Key S/R entry zone, HTF bias aligns (unless `CHoCH` reversal), confirming candle pressure is present, `R:R >= 1.5`, there is **no opposing CVD divergence**, and no active trade/signal already locks that index.
+   - `WAIT (PULLBACK)`: Directional bias exists, but price is outside zone tolerance, HTF/candle opposes, `R:R < 1.5`, or opposing absorption divergence is flagged. **Do not enter manually.**
    - `NO TRADE`: Neutral score (`|score| < 18`); stand aside.
 3. **CVD Proxy Verification**:
-   - Spot indices report zero volume on Yahoo Finance, so TradeBuddy uses NSE ETF proxies (`NIFTYBEES.NS`, `BANKBEES.NS`, `MID150BEES.NS`, `SENSEXIETF.NS`). Watch for `BULLISH_DIV` (lower price low + higher CVD low) against bearish setups, or `BEARISH_DIV` against bullish setups.
-4. **Option Chain Confirmation (`Tab 2`)**:
-   - Verify strike-level Call vs Put OI walls do not sit immediately ahead of `Target 1`, and check `Near-ATM (±5) PCR` aligns with direction.
-5. **Risk Guardrails**:
-   - Confirm `Trading Capital (₹)`, `Risk / Trade (%)` (default `1.0%`), and `Max Daily Loss (%)` (default `3.0%`). If the daily drawdown halt banner (`🛑 DAILY RISK GUARDRAIL`) appears, stop trading for the day.
+   - Spot indices report zero volume on Yahoo Finance, so TradeBuddy uses NSE ETF proxies (`NIFTYBEES.NS`, `BANKBEES.NS`, `MID150BEES.NS`, `SENSEXIETF.NS`) within the same intraday session to prevent cross-day reset false divergences.
+4. **Option Chain & Revised Lot Sizes (`Tab 2`)**:
+   - Verify strike-level Call vs Put OI walls do not sit immediately ahead of `Target 1`, and confirm **lot size** matches SEBI/exchange rules (`NIFTY: 65`, `BANKNIFTY: 30`, `FINNIFTY: 60`, `MIDCPNIFTY: 120`, `SENSEX: 20` / `25` Jan 2027+).
+5. **Progressive Trailing SL & Risk Guardrails**:
+   - Active `PAPER_OPEN` trades automatically protect capital in 4 monotonic stages: `50%` SL risk cut halfway to T1 → `Breakeven` shield at `75%` T1 → `+25%` profit lock on T1 → `T1` lock halfway from T1 to T2, with Hard SL / Target 2 / `15:20 IST` EOD auto-close and 5-minute P&L Telegram updates. If the daily drawdown halt banner (`🛑 DAILY RISK GUARDRAIL`) appears, stop trading for the day.
 
 ### Tab Refresh Behavior
 - **Tab 1 (`🕯️ Chart & Setup Confluence`)**: Only this tab auto-refreshes on your selected timer (`15s` / `30s` / `60s` / `3m`) or via sidebar **🔄 Refresh Chart & Plan Only**.
@@ -56,7 +56,7 @@ Before logging a paper trade or placing a real order, confirm all **5 checkpoint
 ## 4. Paper Trading & Groww Validation SOP
 
 ### Phase A — Paper Trading Inside TradeBuddy (Minimum 20–30 Trades)
-1. On **Tab 1**, wait for `BUY CE` or `BUY PE` (`|score| >= 45`).
+1. On **Tab 1**, wait for `BUY CE` or `BUY PE` (`|score| >= 50`, no active lock on that index).
 2. Click **📝 Log Current Setup as Paper Trade**.
 3. Open **Tab 4 (`📒 Trade Journal & OI History`)** and use its independent refresh to monitor:
    - Live Underlying Spot
@@ -106,10 +106,8 @@ Before logging a paper trade or placing a real order, confirm all **5 checkpoint
 ### B. Admin Insights Panel (`👑 Admin Insights`)
 - Visible **strictly** to logged-in emails matching `ADMIN_EMAILS`.
 - Provides:
-  - KPI totals: **Total Unique Users**, **Active Sessions Today**, **Total Recorded Sessions**, **Total Activity Events**.
-  - **Daily Active Users & Sessions** chart.
-  - **Registered / Signed-In Users Summary**, **Recent Sessions**, and **User Activity Audit Log**.
-  - **⬇️ Export Activity CSV** (`tradebuddy_user_activity.csv`) for offline auditing.
+  - **Trading & P&L Performance Dashboard**: Closed Net P&L (`₹`), Today P&L, Win Rate, Profit Factor, Expectancy / Avg Trade, Max Drawdown, Best/Worst Trade, Open Paper Trades, Cumulative Equity Curve chart, and breakdown tables by Index & Status.
+  - **User & Session Analytics**: KPI totals, **Daily Active Users & Sessions** chart, **Registered Users Summary**, **Recent Sessions**, **User Activity Audit Log**, and **⬇️ Export Activity CSV**.
 
 ### C. Persistent Database Management (`Supabase` / `PostgreSQL`)
 - TradeBuddy supports PostgreSQL (`DATABASE_URL`) and falls back safely to local SQLite (`trading_data.db`) if Postgres is unreachable.
@@ -128,7 +126,7 @@ Never commit `.env`, `.streamlit/secrets.toml`, `.venv/`, or `trading_data.db`. 
    .venv/bin/pytest -v
    .venv/bin/python -c "from streamlit.testing.v1 import AppTest; at = AppTest.from_file('app.py', default_timeout=30); at.run(); print('Exceptions:', at.exception)"
    ```
-2. Verify all `24` tests pass and `AppTest` prints `Exceptions: ElementList()`.
+2. Verify all `30` tests pass and `AppTest` prints `AppTest Exceptions: ElementList() | Tabs: 8`.
 3. Push strictly from `/Users/jitheesh.pj/Desktop/Trading` to `https://github.com/jitheeshjames96/tradebuddy.git` (`main`):
    ```bash
    git -C ~/Desktop/Trading status
@@ -150,3 +148,4 @@ Never commit `.env`, `.streamlit/secrets.toml`, `.venv/`, or `trading_data.db`. 
 | App falls back to `SQLite` instead of `PostgreSQL` | `DATABASE_URL` missing or pointing to IPv6 `db.*.supabase.co` | Switch `DATABASE_URL` in Streamlit Secrets to Supabase **Session Pooler** (`*.pooler.supabase.com:6543`). |
 | Live NSE Option Chain blocked / empty on Cloud | `nseindia.com` rate-limits datacenter IPs | Add `DHAN_CLIENT_ID` + `DHAN_ACCESS_TOKEN` (or Kite keys) in Secrets and switch **Data Feed Mode** to **Broker API (DhanHQ)** or **Broker API (Zerodha Kite)**. |
 | `Telegram brief` skips sending or fails | Missing secrets or bot lacks channel rights | Verify `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`/`TELEGRAM_CHANNEL_ID` in GitHub Actions Secrets; ensure bot is Admin in channel. |
+

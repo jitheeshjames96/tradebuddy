@@ -93,3 +93,18 @@ def test_nearest_entry_zone_target_and_div_gating():
     # Must block immediate trigger because BULLISH_DIV conflicts with Bearish setup
     assert conf.trigger_ready is False
     assert "BULLISH_DIV" in conf.trigger_status_note
+
+
+def test_counter_htf_blocked_without_choch():
+    ts = pd.Timestamp("2026-12-02 10:45+05:30")
+    spot = 25600.0
+    ltf_s = MarketStructureResult(trend="BULLISH")
+    htf_s = MarketStructureResult(trend="BEARISH")
+    sr = SRAnalysis(spot=spot)
+    smc = SMCAnalysis(
+        order_blocks=[OrderBlock("BULLISH", 5, ts, 25590.0, 25610.0, 25600.0, status="FRESH")]
+    )
+    cvd = CVDAnalysis(series=pd.DataFrame(), latest_delta=1000.0, latest_cvd=5000.0, cvd_trend="BULLISH", divergence="NONE")
+    conf = evaluate_confluence(spot, ltf_s, htf_s, sr, smc, cvd, None, zone_tolerance_pct=0.15)
+    assert conf.trigger_ready is False
+    assert "HTF" in conf.trigger_status_note

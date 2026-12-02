@@ -57,7 +57,7 @@ def evaluate_trigger(
     spot: float,
     bar_timestamp: str,
     confluence: ConfluenceResult,
-    threshold: int = 45,
+    threshold: int = 50,
     require_trigger_ready: bool = True,
     lots: int = 1,
 ) -> Optional[TriggerAlert]:
@@ -241,16 +241,19 @@ def format_trade_milestone_telegram(
     new_stop_loss: float,
     target_2: Optional[float],
     unrealized_pnl: float,
+    stage_title: str = "T1 HIT — SL TRAILED TO PROFIT LOCK",
+    stage_reason: Optional[str] = None,
     timestamp_ist: Optional[str] = None,
 ) -> str:
-    """Format Target 1 milestone notification with trailing Stop Loss to Breakeven."""
+    """Format trailing Stop Loss / profit-protection milestone notification."""
     ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M IST")
+    why = stage_reason or f"Spot moved favorably (T1 {target_1:.2f} | Spot {live_spot:.2f})"
     return (
-        f"🛡️ <b>T1 HIT (#{trade_id}) — SL TRAILED TO BREAKEVEN</b>\n"
+        f"🛡️ <b>{stage_title} (#{trade_id})</b>\n"
         f"Contract: <b>{contract}</b>\n"
-        f"Spot crossed T1 <code>{target_1:.2f}</code> (Now: <code>{live_spot:.2f}</code>)\n"
-        f"Option LTP: <code>₹{live_opt_ltp:.2f}</code> | Open Net P&L: <b>₹{unrealized_pnl:+,.0f}</b>\n"
-        f"New Spot SL: <code>{new_stop_loss:.2f}</code> (Risk-Free) | Next Target: <code>{target_2 or 'Trail'}</code>\n"
+        f"{why}\n"
+        f"Option LTP: <code>₹{live_opt_ltp:.2f}</code> | Open Net P&amp;L: <b>₹{unrealized_pnl:+,.0f}</b>\n"
+        f"New Spot SL: <code>{new_stop_loss:.2f}</code> | Next Target: <code>{target_2 or 'Trail'}</code>\n"
         f"Time: {ts}"
     )
 

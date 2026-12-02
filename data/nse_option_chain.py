@@ -125,11 +125,15 @@ class NSEOptionChainProvider(OptionChainProvider):
                     "ce_vol": int(ce.get("totalTradedVolume", 0) or 0),
                     "ce_iv": float(ce.get("impliedVolatility", 0.0) or 0.0),
                     "ce_ltp": float(ce.get("lastPrice", 0.0) or 0.0),
+                    "ce_chg": round(float(ce.get("change", 0.0) or 0.0), 2),
+                    "ce_pchg": round(float(ce.get("pChange", 0.0) or 0.0), 2),
                     "pe_oi": int(pe.get("openInterest", 0) or 0),
                     "pe_chg_oi": int(pe.get("changeinOpenInterest", 0) or 0),
                     "pe_vol": int(pe.get("totalTradedVolume", 0) or 0),
                     "pe_iv": float(pe.get("impliedVolatility", 0.0) or 0.0),
                     "pe_ltp": float(pe.get("lastPrice", 0.0) or 0.0),
+                    "pe_chg": round(float(pe.get("change", 0.0) or 0.0), 2),
+                    "pe_pchg": round(float(pe.get("pChange", 0.0) or 0.0), 2),
                 }
             )
 

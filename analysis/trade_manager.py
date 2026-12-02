@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -17,7 +17,7 @@ from alerts import (
     is_indian_market_open,
 )
 from analysis.risk_manager import estimate_fno_charges
-from config import INDICES, IST_TIMEZONE
+from config import IST_TIMEZONE, get_effective_lot_size
 from storage import TradingStorage, _lookup_live_option_ltp
 
 
@@ -124,6 +124,8 @@ def notify_trade_executed(
     bias: str,
     send_fn: Optional[TelegramSender],
     now_dt: Optional[datetime] = None,
+    expiry: str = "",
+    lot_size: Optional[int] = None,
 ) -> bool:
     """Send immediate, deduplicated Telegram alert when a trade is executed/logged."""
     if send_fn is None:
@@ -131,7 +133,8 @@ def notify_trade_executed(
     if not db.claim_notification(f"EXEC|{trade_id}", category="EXEC", min_interval_seconds=0, now_dt=now_dt):
         return False
 
-    qty = lots * INDICES[index_key].lot_size if index_key in INDICES else lots
+    eff_lot = int(lot_size) if (lot_size and lot_size > 0) else get_effective_lot_size(index_key, expiry or None)
+    qty = lots * eff_lot
     msg = format_trade_executed_telegram(
         trade_id=trade_id,
         index_key=index_key,
@@ -172,8 +175,11 @@ def notify_trade_manual_exit(
         return False
 
     idx_k = str(trade_row.get("index_key", ""))
+    expiry = str(trade_row.get("expiry") or "")
     lots = int(trade_row.get("lots") or 1)
-    qty = lots * INDICES[idx_k].lot_size if idx_k in INDICES else lots
+    stored_lot = int(trade_row.get("lot_size") or 0) if pd.notna(trade_row.get("lot_size")) else 0
+    eff_lot = stored_lot if stored_lot > 0 else get_effective_lot_size(idx_k, expiry or None)
+    qty = lots * eff_lot
     entry_px = float(trade_row.get("option_entry_price") or 0.0)
     charges, net_pnl = _compute_net_pnl(entry_px, exit_opt_px, qty)
     msg = format_trade_closed_telegram(
@@ -191,6 +197,143 @@ def notify_trade_manual_exit(
     )
     ok, _ = send_fn(msg)
     return ok
+
+
+def _evaluate_progressive_trailing_sl(
+    is_bull: bool,
+    spot_entry: float,
+    cur_spot: float,
+    current_sl: Optional[float],
+    target_1: Optional[float],
+    target_2: Optional[float],
+) -> Optional[Tuple[str, float, str, bool]]:
+    """Compute monotonic logical trailing SL milestone based on favorable progress.
+
+    Returns (stage_key, new_sl, reason, mark_t1_hit) or None if no SL improvement warranted.
+    """
+    if current_sl is None or target_1 is None or spot_entry <= 0:
+        return None
+    t1_move = abs(target_1 - spot_entry)
+    if t1_move < 5.0:
+        return None
+
+    fav_move = (cur_spot - spot_entry) if is_bull else (spot_entry - cur_spot)
+    if fav_move <= 0:
+        return None
+    prog_t1 = fav_move / t1_move
+    sign = 1.0 if is_bull else -1.0
+
+    # Stage 4: Runner halfway from T1 to T2 -> lock full Target 1 level
+    if target_2 is not None and abs(target_2 - target_1) >= 5.0 and prog_t1 >= 1.0:
+        fav_past_t1 = (cur_spot - target_1) if is_bull else (target_1 - cur_spot)
+        if fav_past_t1 / abs(target_2 - target_1) >= 0.50:
+            cand = round(target_1, 2)
+            improved = (cand > current_sl + 1.0) if is_bull else (cand < current_sl - 1.0)
+            if improved:
+                return (
+                    "TRAIL_RUN",
+                    cand,
+                    f"Runner reached 50% toward T2 ({target_2:.2f}) — SL trailed to lock T1 ({cand:.2f})",
+                    True,
+                )
+
+    # Stage 3: Target 1 crossed -> lock 25% of T1 gain to protect net profit after charges
+    if prog_t1 >= 1.0:
+        cand = round(spot_entry + sign * (0.25 * t1_move), 2)
+        improved = (cand > current_sl + 1.0) if is_bull else (cand < current_sl - 1.0)
+        if improved:
+            return (
+                "T1",
+                cand,
+                f"T1 ({target_1:.2f}) hit — SL trailed to lock profit at {cand:.2f}",
+                True,
+            )
+
+    # Stage 2: 75% to Target 1 -> move SL to Breakeven shield (capital 100% protected)
+    if prog_t1 >= 0.75:
+        buffer = min(3.0, t1_move * 0.05)
+        cand = round(spot_entry + sign * buffer, 2)
+        improved = (cand > current_sl + 1.0) if is_bull else (cand < current_sl - 1.0)
+        if improved:
+            return (
+                "TRAIL_BE",
+                cand,
+                f"75% progress to T1 ({target_1:.2f}) — SL moved to Breakeven shield ({cand:.2f})",
+                False,
+            )
+
+    # Stage 1: 50% to Target 1 -> cut initial Spot SL risk in half
+    if prog_t1 >= 0.50:
+        in_initial_risk = (current_sl < spot_entry) if is_bull else (current_sl > spot_entry)
+        if in_initial_risk:
+            cand = round((spot_entry + current_sl) / 2.0, 2)
+            improved = (cand > current_sl + 1.0) if is_bull else (cand < current_sl - 1.0)
+            if improved:
+                return (
+                    "TRAIL_HALF",
+                    cand,
+                    f"50% progress to T1 ({target_1:.2f}) — SL tightened by 50% to protect capital ({cand:.2f})",
+                    False,
+                )
+
+    return None
+
+
+def resolve_open_signals(
+    db: TradingStorage,
+    spot_map: Dict[str, float],
+    chain_map: Dict[Any, pd.DataFrame],
+    max_age_minutes: int = 180,
+    now_ist: Optional[datetime] = None,
+) -> int:
+    """Silently close stale/resolved SIGNAL rows once SL, Target, or time expiry is reached."""
+    sig_df = db.get_open_signals()
+    if sig_df.empty:
+        return 0
+    now = now_ist or datetime.now(ZoneInfo(IST_TIMEZONE))
+    now_naive = now.replace(tzinfo=None) if now.tzinfo else now
+    resolved_count = 0
+
+    for _, row in sig_df.iterrows():
+        trade_id = int(row["id"])
+        idx_k = str(row.get("index_key", ""))
+        cur_spot = spot_map.get(idx_k)
+        created_dt = _parse_dt(str(row.get("created_at") or ""))
+        age_min = ((now_naive - created_dt).total_seconds() / 60.0) if created_dt else 0.0
+        expiry = str(row.get("expiry") or "")
+        contract = str(row.get("option_contract") or idx_k)
+        lots = int(row.get("lots") or 1)
+        stored_lot = int(row.get("lot_size") or 0) if pd.notna(row.get("lot_size")) else 0
+        eff_lot = stored_lot if stored_lot > 0 else get_effective_lot_size(idx_k, expiry or None)
+        qty = lots * eff_lot
+        entry_px = float(row.get("option_entry_price") or 0.0)
+        stop_loss = float(row["stop_loss"]) if pd.notna(row.get("stop_loss")) and row.get("stop_loss") else None
+        target_1 = float(row["target"]) if pd.notna(row.get("target")) and row.get("target") else None
+        spot_entry = float(row.get("spot_entry") or (cur_spot or 0.0))
+        direction = str(row.get("direction", "")).upper()
+        is_bull = direction == "BULLISH" or ("CE" in contract.upper() and "PE" not in contract.upper())
+
+        new_status = None
+        note = ""
+        if cur_spot is not None and cur_spot > 0:
+            if stop_loss is not None and ((cur_spot <= stop_loss) if is_bull else (cur_spot >= stop_loss)):
+                new_status = "SL_HIT"
+                note = "Signal invalidated at Spot SL"
+            elif target_1 is not None and ((cur_spot >= target_1) if is_bull else (cur_spot <= target_1)):
+                new_status = "TARGET_HIT"
+                note = "Signal reached Target 1"
+        if new_status is None and age_min >= max_age_minutes:
+            new_status = "CLOSED"
+            note = f"Signal expired after {int(age_min)}m without manual entry"
+
+        if new_status is not None:
+            chain = chain_map.get((idx_k, expiry)) if (expiry and (idx_k, expiry) in chain_map) else chain_map.get(idx_k)
+            live_ltp = _lookup_live_option_ltp(contract, chain)
+            mark_px = _estimate_option_mark_price(entry_px, spot_entry, cur_spot or spot_entry, is_bull, live_ltp)
+            _, net_pnl = _compute_net_pnl(entry_px, mark_px, qty)
+            db.update_trade_outcome(trade_id, new_status, net_pnl, mark_px, note)
+            resolved_count += 1
+    return resolved_count
 
 
 def manage_open_trades(
@@ -223,7 +366,10 @@ def manage_open_trades(
             continue
 
         lots = int(row.get("lots") or 1)
-        qty = lots * INDICES[idx_k].lot_size if idx_k in INDICES else lots
+        expiry = str(row.get("expiry") or "")
+        stored_lot = int(row.get("lot_size") or 0) if pd.notna(row.get("lot_size")) else 0
+        eff_lot = stored_lot if stored_lot > 0 else get_effective_lot_size(idx_k, expiry or None)
+        qty = lots * eff_lot
         spot_entry = float(row.get("spot_entry") or cur_spot)
         entry_px = float(row.get("option_entry_price") or 0.0)
         stop_loss = float(row["stop_loss"]) if pd.notna(row.get("stop_loss")) and row.get("stop_loss") else None
@@ -233,7 +379,8 @@ def manage_open_trades(
         direction = str(row.get("direction", "")).upper()
         is_bull = direction == "BULLISH" or ("CE" in contract.upper() and "PE" not in contract.upper())
 
-        live_ltp = _lookup_live_option_ltp(contract, chain_map.get(idx_k))
+        chain = chain_map.get((idx_k, expiry)) if (expiry and (idx_k, expiry) in chain_map) else chain_map.get(idx_k)
+        live_ltp = _lookup_live_option_ltp(contract, chain)
         mark_px = _estimate_option_mark_price(entry_px, spot_entry, cur_spot, is_bull, live_ltp)
         charges, net_pnl = _compute_net_pnl(entry_px, mark_px, qty)
 
@@ -243,8 +390,16 @@ def manage_open_trades(
                 (cur_spot <= stop_loss) if is_bull else (cur_spot >= stop_loss)
             )
             if sl_hit:
-                status = "CLOSED" if t1_hit else "SL_HIT"
-                reason = "Trailed Breakeven SL hit after T1" if t1_hit else f"Hard Spot SL ({stop_loss:.2f}) hit"
+                protected_profit = stop_loss is not None and (
+                    (stop_loss > spot_entry + 1.0) if is_bull else (stop_loss < spot_entry - 1.0)
+                )
+                at_breakeven = stop_loss is not None and abs(stop_loss - spot_entry) <= max(5.0, abs(spot_entry) * 0.0005)
+                if t1_hit or protected_profit or at_breakeven:
+                    status = "TARGET_HIT" if (protected_profit and net_pnl > 0) else "CLOSED"
+                    reason = f"Trailed Capital-Lock SL ({stop_loss:.2f}) hit"
+                else:
+                    status = "SL_HIT"
+                    reason = f"Hard Spot SL ({stop_loss:.2f}) hit"
                 db.update_trade_outcome(trade_id, status, net_pnl, mark_px, reason)
                 tg_sent = False
                 if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
@@ -277,34 +432,62 @@ def manage_open_trades(
             t1_crossed = target_1 is not None and (
                 (cur_spot >= target_1) if is_bull else (cur_spot <= target_1)
             )
-            if t1_crossed:
-                if close_on_t1 or target_2 is None:
-                    reason = f"Target 1 ({target_1:.2f}) reached"
-                    db.update_trade_outcome(trade_id, "TARGET_HIT", net_pnl, mark_px, reason)
-                    tg_sent = False
-                    if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
-                        tg_sent, _ = send_fn(
-                            format_trade_closed_telegram(
-                                trade_id, contract, "TARGET_HIT", reason, spot_entry, cur_spot,
-                                entry_px, mark_px, lots, charges, net_pnl,
-                            )
+            if t1_crossed and (close_on_t1 or target_2 is None):
+                reason = f"Target 1 ({target_1:.2f}) reached"
+                db.update_trade_outcome(trade_id, "TARGET_HIT", net_pnl, mark_px, reason)
+                tg_sent = False
+                if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
+                    tg_sent, _ = send_fn(
+                        format_trade_closed_telegram(
+                            trade_id, contract, "TARGET_HIT", reason, spot_entry, cur_spot,
+                            entry_px, mark_px, lots, charges, net_pnl,
                         )
-                    events.append(ManagedTradeEvent(trade_id, contract, "TARGET_HIT", reason, tg_sent))
-                    continue
-                elif not t1_hit:
-                    # Trail SL to Spot Entry (Breakeven) and protect profits cleanly
-                    be_sl = round(spot_entry, 2)
-                    trail_note = f"T1 ({target_1:.2f}) hit — SL trailed to Breakeven ({be_sl:.2f})"
-                    db.trail_trade_stop_loss(trade_id, be_sl, trail_note, mark_t1_hit=True)
-                    tg_sent = False
-                    if send_fn and db.claim_notification(f"T1|{trade_id}", "T1_TRAIL", 0, now_dt=now_naive):
-                        tg_sent, _ = send_fn(
-                            format_trade_milestone_telegram(
-                                trade_id, contract, cur_spot, mark_px, target_1, be_sl, target_2, net_pnl
-                            )
+                    )
+                events.append(ManagedTradeEvent(trade_id, contract, "TARGET_HIT", reason, tg_sent))
+                continue
+
+            trail_step = _evaluate_progressive_trailing_sl(
+                is_bull=is_bull,
+                spot_entry=spot_entry,
+                cur_spot=cur_spot,
+                current_sl=stop_loss,
+                target_1=target_1,
+                target_2=target_2,
+            )
+            if trail_step is not None:
+                stage_key, new_sl, trail_reason, mark_t1 = trail_step
+                db.trail_trade_stop_loss(
+                    trade_id,
+                    new_sl,
+                    trail_reason,
+                    mark_t1_hit=(t1_hit or mark_t1),
+                )
+                stop_loss = new_sl
+                t1_hit = t1_hit or mark_t1
+                stage_title = {
+                    "TRAIL_HALF": "50% RISK CUT — SL TRAILED",
+                    "TRAIL_BE": "CAPITAL SHIELD — SL AT BREAKEVEN",
+                    "T1": "T1 HIT — SL TRAILED TO PROFIT LOCK",
+                    "TRAIL_RUN": "RUNNER LOCK — SL TRAILED TO T1",
+                }.get(stage_key, "TRAILING SL UPDATED")
+                tg_sent = False
+                if send_fn and db.claim_notification(f"{stage_key}|{trade_id}", "TRAIL_SL", 0, now_dt=now_naive):
+                    tg_sent, _ = send_fn(
+                        format_trade_milestone_telegram(
+                            trade_id,
+                            contract,
+                            cur_spot,
+                            mark_px,
+                            target_1 or cur_spot,
+                            new_sl,
+                            target_2,
+                            net_pnl,
+                            stage_title=stage_title,
+                            stage_reason=trail_reason,
                         )
-                    events.append(ManagedTradeEvent(trade_id, contract, "T1_TRAIL", trail_note, tg_sent))
-                    continue
+                    )
+                events.append(ManagedTradeEvent(trade_id, contract, stage_key, trail_reason, tg_sent))
+                continue
 
             trade_date = str(row.get("trade_date", today_str))
             eod_due = (

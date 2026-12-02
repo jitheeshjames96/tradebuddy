@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 
 from analysis.risk_manager import compute_risk_plan, estimate_fno_charges
-from storage import TradingStorage, enrich_journal_with_live_prices
+from storage import TradingStorage, _normalize_pg_url, enrich_journal_with_live_prices
 
 
 def test_storage_journal_and_oi_snapshots(tmp_path: Path):
@@ -107,3 +107,18 @@ def test_enrich_journal_live_pnl(tmp_path: Path):
     assert enriched.iloc[0]["live_net_pnl"] > 2000.0
     assert enriched.iloc[0]["action"] == "BUY PE"
     assert enriched.iloc[0]["target_2"] == 25450.0
+
+
+def test_postgres_unreachable_falls_back_to_sqlite(tmp_path: Path):
+    norm = _normalize_pg_url("postgresql://postgres:MyPass@30014@aws-0-ap-south-1.pooler.supabase.com:6543/postgres")
+    assert "MyPass%4030014@aws-0-ap-south-1.pooler.supabase.com:6543" in norm
+    assert "sslmode=require" in norm
+
+    db = TradingStorage(
+        db_path=tmp_path / "fallback.db",
+        database_url="postgresql://postgres:pass@db.fakeproj.supabase.co:5432/postgres?connect_timeout=1",
+    )
+    assert db.is_postgres is False
+    assert "SQLite" in db.backend_name
+    assert "Session Pooler" in db.pg_error
+    assert db.get_journal().empty

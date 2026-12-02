@@ -26,7 +26,7 @@ from analysis.risk_manager import compute_risk_plan, estimate_fno_charges
 from analysis.smc_blocks import analyze_smc_blocks
 from analysis.support_resistance import analyze_support_resistance
 from config import INDICES
-from data.broker_adapter import get_providers
+from data.broker_adapter import get_config_value, get_providers
 from data.demo_data import generate_demo_ohlcv, generate_demo_option_chain
 from data.nse_market_data import NSEMarketClient, NSEMarketOverview
 from data.nse_option_chain import NSEOptionChainProvider
@@ -53,11 +53,11 @@ DB = TradingStorage()
 if "seen_trigger_keys" not in st.session_state:
     st.session_state["seen_trigger_keys"] = set()
 if "tg_token_input" not in st.session_state:
-    st.session_state["tg_token_input"] = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    st.session_state["tg_token_input"] = get_config_value("TELEGRAM_BOT_TOKEN")
 if "tg_pending_chat_id" in st.session_state:
     st.session_state["tg_chat_input"] = st.session_state.pop("tg_pending_chat_id")
 elif "tg_chat_input" not in st.session_state:
-    st.session_state["tg_chat_input"] = os.getenv("TELEGRAM_CHAT_ID", "")
+    st.session_state["tg_chat_input"] = get_config_value("TELEGRAM_CHAT_ID")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -744,6 +744,8 @@ with tab4:
     with j_hdr2:
         if st.button("🔄 Refresh Live P&L", width="stretch", key="refresh_journal_pnl"):
             st.cache_data.clear()
+    if DB.pg_error:
+        st.warning(DB.pg_error)
 
     stats = DB.get_journal_stats()
     journal_df = DB.get_journal(limit=100)
@@ -1017,6 +1019,8 @@ with tab6:
 
     st.divider()
     st.subheader("🗄️ Free Cloud Hosting + Persistent Database Storage")
+    if DB.pg_error:
+        st.warning(DB.pg_error)
     st.markdown(
         f"**Active Database Backend:** `{DB.backend_name}`\n\n"
         """
@@ -1024,7 +1028,7 @@ Because free app hosts (like **Streamlit Community Cloud** or **Hugging Face Spa
 
 1. **Database (Free Forever, Persistent)**:
    - Create a free project at **Supabase** (`supabase.com` — 500 MB Postgres) or **Neon** (`neon.tech` — 0.5 GB Postgres).
-   - Copy your Postgres connection string (`postgresql://postgres:...@...:5432/postgres`).
+   - **Important for Supabase + Streamlit Cloud**: Click **Connect → ORMs / Connection String** and choose **Session Pooler** or **Transaction Pooler** (`*.pooler.supabase.com`, IPv4) — **NOT** Direct Connection (`db.*.supabase.co`), because Direct uses IPv6 which Streamlit Cloud blocks!
    - Add `DATABASE_URL="postgresql://..."` in `.env` (local) or **Streamlit App Settings → Secrets** (cloud). `storage.py` automatically creates `trade_journal` and `oi_snapshots` tables in Postgres!
 2. **Free App Hosting**:
    - **Streamlit Community Cloud (`share.streamlit.io`)**: Push this folder (`.gitignore` already protects `.venv`, `.env`, `trading_data.db`) to GitHub → deploy `app.py` → paste `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and broker keys into **Secrets**.

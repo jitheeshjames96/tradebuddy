@@ -5,6 +5,7 @@ import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import quote, unquote
 
 import pandas as pd
 
@@ -30,6 +31,38 @@ def _resolve_database_url(override: Optional[str] = None) -> str:
     return ""
 
 
+def _normalize_pg_url(url: str) -> str:
+    """Safely encode special characters (like '@') in password and ensure SSL + timeout."""
+    if not url or "://" not in url:
+        return url
+
+    scheme, rest = url.split("://", 1)
+    if "/" in rest:
+        authority, tail = rest.split("/", 1)
+        tail = f"/{tail}"
+    elif "?" in rest:
+        authority, tail = rest.split("?", 1)
+        tail = f"?{tail}"
+    else:
+        authority, tail = rest, ""
+
+    if "@" in authority:
+        userinfo, hostport = authority.rsplit("@", 1)
+        if ":" in userinfo:
+            user, raw_pass = userinfo.split(":", 1)
+            encoded_pass = quote(unquote(raw_pass), safe="")
+            authority = f"{user}:{encoded_pass}@{hostport}"
+
+    url = f"{scheme}://{authority}{tail}"
+    sep = "&" if "?" in url else "?"
+    if "sslmode=" not in url and ("supabase" in url or "neon" in url or "render" in url):
+        url = f"{url}{sep}sslmode=require"
+        sep = "&"
+    if "connect_timeout=" not in url:
+        url = f"{url}{sep}connect_timeout=8"
+    return url
+
+
 class TradingStorage:
     """Thread-safe persistent store supporting PostgreSQL (cloud) and SQLite (local)."""
 
@@ -38,11 +71,26 @@ class TradingStorage:
         db_path: Optional[Path] = None,
         database_url: Optional[str] = None,
     ) -> None:
-        self.database_url = _resolve_database_url(database_url)
+        raw_url = _resolve_database_url(database_url)
+        self.database_url = _normalize_pg_url(raw_url)
         self.is_postgres = self.database_url.startswith(("postgres://", "postgresql://"))
+        self.pg_error: str = ""
         self.db_path = Path(db_path or DEFAULT_DB_PATH)
-        if not self.is_postgres:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.is_postgres:
+            try:
+                self._init_schema()
+                return
+            except Exception as exc:
+                hint = ""
+                if ".supabase.co" in self.database_url and "pooler." not in self.database_url:
+                    hint = (
+                        " Hint: Supabase Direct URL (`db.*.supabase.co`) is IPv6-only and unreachable from Streamlit Cloud. "
+                        "In Supabase → Connect, copy the **Session Pooler** or **Transaction Pooler** URI (`*.pooler.supabase.com`, IPv4) instead!"
+                    )
+                self.pg_error = f"PostgreSQL connection failed ({exc}). Falling back to SQLite.{hint}"
+                self.is_postgres = False
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     @property
@@ -54,7 +102,11 @@ class TradingStorage:
             import psycopg
             from psycopg.rows import dict_row
 
-            return psycopg.connect(self.database_url, row_factory=dict_row)
+            return psycopg.connect(
+                self.database_url,
+                row_factory=dict_row,
+                prepare_threshold=None,
+            )
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         return conn

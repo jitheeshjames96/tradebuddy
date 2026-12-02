@@ -38,7 +38,7 @@ from analysis.trade_manager import (
 )
 from auth import is_google_oidc_configured, require_google_auth
 from config import INDICES, get_effective_lot_size
-from data.broker_adapter import get_config_value, get_providers
+from data.broker_adapter import DhanBrokerAdapter, get_config_value, get_providers
 from data.demo_data import generate_demo_ohlcv, generate_demo_option_chain
 from data.nse_market_data import NSEMarketClient, NSEMarketOverview
 from data.nse_option_chain import NSEOptionChainProvider
@@ -77,6 +77,109 @@ if "tg_pending_chat_id" in st.session_state:
     st.session_state["tg_chat_input"] = st.session_state.pop("tg_pending_chat_id")
 elif "tg_chat_input" not in st.session_state:
     st.session_state["tg_chat_input"] = _init_tg_chat
+if "dhan_client_override" not in st.session_state:
+    st.session_state["dhan_client_override"] = get_config_value("DHAN_CLIENT_ID")
+if "dhan_token_override" not in st.session_state:
+    st.session_state["dhan_token_override"] = get_config_value("DHAN_ACCESS_TOKEN")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def check_dhan_health_cached(client_id: str, access_token: str, nonce: int) -> Dict:
+    _ = nonce
+    if not client_id or not access_token:
+        return {"ok": False, "error": "Missing DHAN_CLIENT_ID or DHAN_ACCESS_TOKEN in Secrets."}
+    return DhanBrokerAdapter(client_id, access_token).verify_connection()
+
+
+def _parse_contract_parts(contract: str) -> tuple[Optional[float], str]:
+    parts = str(contract or "").strip().split()
+    if len(parts) < 3:
+        return None, ""
+    try:
+        return float(parts[1]), parts[2].upper()
+    except ValueError:
+        return None, ""
+
+
+def _execute_dhan_entry(
+    adapter: DhanBrokerAdapter,
+    index_key: str,
+    expiry: str,
+    contract: str,
+    lots: int,
+    lot_size: int,
+    opt_ltp: float,
+    order_type: str = "MARKET",
+    product_type: str = "INTRADAY",
+) -> Dict:
+    strike, opt_type = _parse_contract_parts(contract)
+    if strike is None or opt_type not in ("CE", "PE"):
+        return {"ok": False, "error": f"Cannot parse strike/option type from `{contract}`."}
+    sec_id, seg, trd_sym = adapter.resolve_option_security_id(index_key, expiry, strike, opt_type)
+    if not sec_id:
+        return {"ok": False, "error": f"Could not resolve Dhan securityId for `{contract}` ({expiry})."}
+    qty = int(lots) * int(lot_size)
+    res = adapter.place_option_order(
+        security_id=sec_id,
+        exchange_segment=seg,
+        transaction_type="BUY",
+        quantity=qty,
+        order_type=order_type,
+        product_type=product_type,
+        price=opt_ltp,
+    )
+    if not res.get("ok"):
+        return res
+    order_id = res["order_id"]
+    st_info = adapter.get_order_status(order_id)
+    fill_px = float(st_info.get("traded_price") or 0.0) if st_info.get("ok") else 0.0
+    return {
+        "ok": True,
+        "order_id": order_id,
+        "security_id": sec_id,
+        "exchange_segment": seg,
+        "trading_symbol": trd_sym,
+        "fill_price": fill_px if fill_px > 0 else float(opt_ltp),
+    }
+
+
+def _execute_dhan_exit(
+    adapter: Optional[DhanBrokerAdapter],
+    row: pd.Series,
+    qty: int,
+    order_type: str = "MARKET",
+    product_type: str = "INTRADAY",
+) -> tuple[bool, str, float]:
+    if adapter is None:
+        return False, "Dhan adapter unavailable", 0.0
+    sec_id = str(row.get("security_id") or "").strip()
+    seg = str(row.get("exchange_segment") or "").strip()
+    idx_k = str(row.get("index_key") or "")
+    expiry = str(row.get("expiry") or "")
+    contract = str(row.get("option_contract") or "")
+    if not sec_id or not seg:
+        strike, opt_type = _parse_contract_parts(contract)
+        if strike is not None and opt_type in ("CE", "PE"):
+            sec_id_r, seg_r, _ = adapter.resolve_option_security_id(idx_k, expiry, strike, opt_type)
+            sec_id = sec_id_r or ""
+            seg = seg_r or seg
+    if not sec_id or not seg:
+        return False, f"Missing securityId for {contract}", 0.0
+
+    res = adapter.place_option_order(
+        security_id=sec_id,
+        exchange_segment=seg,
+        transaction_type="SELL",
+        quantity=int(qty),
+        order_type=order_type,
+        product_type=product_type,
+    )
+    if not res.get("ok"):
+        return False, str(res.get("error") or "Dhan SELL rejected"), 0.0
+    oid = res["order_id"]
+    st_info = adapter.get_order_status(oid)
+    fill_px = float(st_info.get("traded_price") or 0.0) if st_info.get("ok") else 0.0
+    return True, f"Order {oid}", fill_px
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -304,6 +407,74 @@ with st.sidebar:
         value=False,
         help="When checked, valid BUY CE/PE setup triggers automatically open a tracked PAPER_OPEN position (max 1 active trade per index).",
     )
+
+    st.divider()
+    st.subheader("⚡ Trading Execution Mode")
+    dhan_cid_eff = (st.session_state.get("dhan_client_override") or get_config_value("DHAN_CLIENT_ID")).strip()
+    dhan_tok_eff = (st.session_state.get("dhan_token_override") or get_config_value("DHAN_ACCESS_TOKEN")).strip()
+    dhan_adapter_active: Optional[DhanBrokerAdapter] = (
+        DhanBrokerAdapter(dhan_cid_eff, dhan_tok_eff) if (dhan_cid_eff and dhan_tok_eff) else None
+    )
+    live_trading_armed = False
+    dhan_health: Dict = {"ok": False}
+    dhan_order_type = "MARKET"
+    dhan_product_type = "INTRADAY"
+
+    if not current_user.is_admin:
+        st.info("🟡 **Paper Trading Only** — Live broker execution is restricted to authorized Admins.")
+    else:
+        enable_live_ui = st.toggle(
+            "🔴 Enable Live Trading (DhanHQ Account)",
+            value=False,
+            key="live_trading_toggle",
+            help="OFF = Safe Paper Trading only. Turn ON and confirm below to place real F&O orders via DhanHQ v2.",
+        )
+        if enable_live_ui:
+            c_dh1, c_dh2 = st.columns([2.2, 1])
+            with c_dh2:
+                if st.button("🔄 Check", key="recheck_dhan_tok"):
+                    st.session_state.setdefault("dhan_health_nonce", 0)
+                    st.session_state["dhan_health_nonce"] += 1
+            dhan_health = check_dhan_health_cached(
+                dhan_cid_eff,
+                dhan_tok_eff,
+                int(st.session_state.get("dhan_health_nonce", 0)),
+            )
+            with c_dh1:
+                if dhan_health.get("ok"):
+                    st.success(
+                        f"🟢 Dhan Live Connected (`{dhan_health.get('client_id')}`)\n\n"
+                        f"Avail Margin: **₹{dhan_health.get('available_balance', 0):,.0f}** • "
+                        f"Validity: `{dhan_health.get('token_validity', '24h')}`"
+                    )
+                else:
+                    st.error(f"🔴 Dhan Token Invalid/Expired: {dhan_health.get('error', 'Configure Secrets')}")
+
+            with st.expander("🔑 Renew 24h Dhan Token (Optional Session Override)", expanded=not dhan_health.get("ok")):
+                new_cid = st.text_input("Dhan Client ID", value=dhan_cid_eff, key="dhan_cid_in")
+                new_tok = st.text_input("Dhan Access Token (24h)", value=dhan_tok_eff, type="password", key="dhan_tok_in")
+                if st.button("💾 Apply Dhan Credentials for Session", width="stretch"):
+                    st.session_state["dhan_client_override"] = new_cid.strip()
+                    st.session_state["dhan_token_override"] = new_tok.strip()
+                    st.session_state["dhan_health_nonce"] = int(st.session_state.get("dhan_health_nonce", 0)) + 1
+                    st.rerun()
+
+            col_dp1, col_dp2 = st.columns(2)
+            with col_dp1:
+                dhan_product_type = st.selectbox("Product", options=["INTRADAY", "MARGIN"], index=0, key="dhan_prod")
+            with col_dp2:
+                dhan_order_type = st.selectbox("Order Type", options=["MARKET", "LIMIT"], index=0, key="dhan_ord_type")
+
+            confirm_live = st.checkbox(
+                "☑️ Confirm REAL-MONEY orders on my Dhan account",
+                value=False,
+                key="confirm_live_dhan_orders",
+            )
+            live_trading_armed = bool(dhan_adapter_active is not None and dhan_health.get("ok") and confirm_live)
+            if not live_trading_armed:
+                st.warning("Live switch is ON, but still **Paper Mode** until Dhan token passes & confirmation box is checked.")
+        else:
+            st.caption("🟡 **Paper Trading Mode Active** — Toggle above only when ready to trade live with Dhan.")
 
     st.divider()
     st.subheader("🚨 Auto-Trigger Alerts")
@@ -536,6 +707,28 @@ def render_live_chart_tab() -> None:
     # Silently resolve stale/expired SIGNAL rows before evaluating new setups
     resolve_open_signals(DB, live_spot_map, live_chain_map)
 
+    broker_exit_cb = (
+        (
+            lambda r, q: _execute_dhan_exit(
+                dhan_adapter_active,
+                r,
+                q,
+                order_type=dhan_order_type,
+                product_type=dhan_product_type,
+            )
+        )
+        if live_trading_armed and dhan_adapter_active is not None
+        else None
+    )
+
+    if live_trading_armed:
+        st.error(
+            f"🔴 **LIVE TRADING ARMED (Dhan Account `{dhan_health.get('client_id')}` • Avail ₹{dhan_health.get('available_balance', 0):,.0f})** "
+            "— Real orders enabled for Admin execution & auto SL/Target exits."
+        )
+    else:
+        st.info("📝 **EXECUTION MODE: PAPER TRADING ONLY** (Safe default — enable Live Dhan switch in Sidebar to trade with broker account).")
+
     if not open_df_live.empty:
         managed_events = manage_open_trades(
             db=DB,
@@ -544,6 +737,7 @@ def render_live_chart_tab() -> None:
             send_fn=tg_sender,
             auto_close_enabled=auto_manage_sl_tgt,
             is_demo=(data_mode == "Demo / Offline"),
+            broker_exit_fn=broker_exit_cb,
         )
         for ev in managed_events:
             if ev.event_type in ("SL_HIT", "TARGET_HIT", "EOD_CLOSE", "TRAIL_HALF", "TRAIL_BE", "T1", "TRAIL_RUN", "T1_TRAIL"):
@@ -777,72 +971,132 @@ def render_live_chart_tab() -> None:
         r3.metric("Max Risk / Trade", f"₹{risk_plan.max_risk_inr:,.0f}")
         r4.metric("Est. Charges (RT)", f"₹{risk_plan.est_roundtrip_charges_inr:,.0f}")
 
-        if st.button("📝 Log Current Setup as Paper Trade", width="stretch"):
-            if risk_plan.trading_halted:
-                st.error(f"🛑 Trade blocked: {risk_plan.halt_reason}")
-            elif DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=90):
-                st.warning(f"⏳ `{opt_contract}` was already logged moments ago — duplicate entry skipped.")
-            else:
-                manual_key = f"MANUAL|{index_key}|{ltf}|{datetime.now().strftime('%Y%m%d%H%M%S')}"
-                DB.record_signal(
-                    bar_key=manual_key,
+        def _save_and_notify_trade(
+            exec_mode: str,
+            status_val: str,
+            opt_entry_px: float,
+            note_txt: str,
+            order_id_val: str = "",
+            sec_id_val: str = "",
+            exch_seg_val: str = "",
+        ) -> None:
+            manual_key = f"{exec_mode}|{index_key}|{ltf}|{datetime.now().strftime('%Y%m%d%H%M%S')}"
+            DB.record_signal(
+                bar_key=manual_key,
+                index_key=index_key,
+                timeframe=ltf,
+                bias=conf.bias,
+                score=conf.score,
+                spot_entry=spot,
+                entry_zone=conf.key_entry_zone,
+                stop_loss=conf.invalidation_level,
+                target=conf.target_level,
+                lots=risk_plan.recommended_lots,
+                option_contract=opt_contract,
+                option_entry_price=opt_entry_px,
+                status=status_val,
+                notes=note_txt,
+                action=tp.action if tp else "",
+                target_2=tp.target_2 if tp else None,
+                risk_reward=tp.risk_reward if tp else None,
+                expiry=oc_res.expiry,
+                lot_size=eff_lot_size,
+                execution_mode=exec_mode,
+                broker_order_id=order_id_val,
+                security_id=sec_id_val,
+                exchange_segment=exch_seg_val,
+            )
+            logged_row = DB.get_trade_by_bar_key(manual_key)
+            tg_ok = False
+            if logged_row and tg_sender is not None:
+                tg_ok = notify_trade_executed(
+                    db=DB,
+                    trade_id=int(logged_row["id"]),
                     index_key=index_key,
                     timeframe=ltf,
-                    bias=conf.bias,
-                    score=conf.score,
-                    spot_entry=spot,
-                    entry_zone=conf.key_entry_zone,
-                    stop_loss=conf.invalidation_level,
-                    target=conf.target_level,
+                    contract=opt_contract,
+                    action=tp.action if tp else ("BUY CE" if conf.score >= 0 else "BUY PE"),
                     lots=risk_plan.recommended_lots,
-                    option_contract=opt_contract,
-                    option_entry_price=est_opt_ltp,
-                    status="PAPER_OPEN",
-                    notes="Logged manually from dashboard",
-                    action=tp.action if tp else "",
+                    spot_entry=spot,
+                    opt_entry=opt_entry_px,
+                    stop_loss=conf.invalidation_level,
+                    target_1=conf.target_level,
                     target_2=tp.target_2 if tp else None,
                     risk_reward=tp.risk_reward if tp else None,
+                    max_risk_inr=risk_plan.max_risk_inr,
+                    score=conf.score,
+                    bias=conf.bias,
+                    send_fn=tg_sender,
                     expiry=oc_res.expiry,
                     lot_size=eff_lot_size,
+                    mode_label=exec_mode,
+                    broker_order_id=order_id_val,
                 )
-                logged_row = DB.get_trade_by_bar_key(manual_key)
-                tg_ok = False
-                if logged_row and tg_sender is not None:
-                    tg_ok = notify_trade_executed(
-                        db=DB,
-                        trade_id=int(logged_row["id"]),
-                        index_key=index_key,
-                        timeframe=ltf,
-                        contract=opt_contract,
-                        action=tp.action if tp else ("BUY CE" if conf.score >= 0 else "BUY PE"),
-                        lots=risk_plan.recommended_lots,
-                        spot_entry=spot,
-                        opt_entry=est_opt_ltp,
-                        stop_loss=conf.invalidation_level,
-                        target_1=conf.target_level,
-                        target_2=tp.target_2 if tp else None,
-                        risk_reward=tp.risk_reward if tp else None,
-                        max_risk_inr=risk_plan.max_risk_inr,
-                        score=conf.score,
-                        bias=conf.bias,
-                        send_fn=tg_sender,
-                        expiry=oc_res.expiry,
-                        lot_size=eff_lot_size,
-                    )
-                DB.record_user_activity(
-                    session_id=st.session_state["session_id"],
-                    user_email=current_user.email,
-                    user_name=current_user.name,
-                    auth_provider=current_user.provider,
-                    event_type="PAPER_TRADE",
-                    detail=f"Logged {opt_contract} @ {est_opt_ltp:.1f} ({risk_plan.recommended_lots} lots)",
-                    last_index=index_key,
-                    last_timeframe=ltf,
-                )
-                tg_note = " Telegram notification sent!" if tg_ok else ""
-                st.success(
-                    f"Logged {opt_contract} @ ₹{est_opt_ltp:.1f} ({risk_plan.recommended_lots} lot(s)) to Trade Journal!{tg_note}"
-                )
+            DB.record_user_activity(
+                session_id=st.session_state["session_id"],
+                user_email=current_user.email,
+                user_name=current_user.name,
+                auth_provider=current_user.provider,
+                event_type="LIVE_DHAN_TRADE" if exec_mode == "LIVE_DHAN" else "PAPER_TRADE",
+                detail=f"{exec_mode} {opt_contract} @ {opt_entry_px:.1f} ({risk_plan.recommended_lots} lots)",
+                last_index=index_key,
+                last_timeframe=ltf,
+            )
+            tg_note = " Telegram notification sent!" if tg_ok else ""
+            ord_note = f" | Dhan Order ID: `{order_id_val}`" if order_id_val else ""
+            st.success(
+                f"Executed [{exec_mode}] {opt_contract} @ ₹{opt_entry_px:.1f} "
+                f"({risk_plan.recommended_lots} lot(s) / {risk_plan.quantity} qty){ord_note}!{tg_note}"
+            )
+
+        if live_trading_armed and dhan_adapter_active is not None:
+            btn_live, btn_paper = st.columns(2)
+            with btn_live:
+                if st.button(f"🔴 Execute LIVE Dhan Order ({risk_plan.recommended_lots}L)", type="primary", width="stretch"):
+                    if risk_plan.trading_halted:
+                        st.error(f"🛑 Trade blocked: {risk_plan.halt_reason}")
+                    elif DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=90):
+                        st.warning(f"⏳ `{opt_contract}` already logged moments ago — duplicate blocked.")
+                    else:
+                        exec_res = _execute_dhan_entry(
+                            dhan_adapter_active,
+                            index_key,
+                            oc_res.expiry,
+                            opt_contract,
+                            risk_plan.recommended_lots,
+                            eff_lot_size,
+                            est_opt_ltp,
+                            order_type=dhan_order_type,
+                            product_type=dhan_product_type,
+                        )
+                        if exec_res.get("ok"):
+                            _save_and_notify_trade(
+                                exec_mode="LIVE_DHAN",
+                                status_val="LIVE_OPEN",
+                                opt_entry_px=float(exec_res.get("fill_price") or est_opt_ltp),
+                                note_txt=f"LIVE Dhan {dhan_product_type} {dhan_order_type} ({exec_res.get('trading_symbol', '')})",
+                                order_id_val=str(exec_res["order_id"]),
+                                sec_id_val=str(exec_res["security_id"]),
+                                exch_seg_val=str(exec_res["exchange_segment"]),
+                            )
+                        else:
+                            st.error(f"🔴 Dhan Order Rejected/Failed: {exec_res.get('error')}")
+            with btn_paper:
+                if st.button("📝 Log Paper Trade Instead", width="stretch"):
+                    if risk_plan.trading_halted:
+                        st.error(f"🛑 Trade blocked: {risk_plan.halt_reason}")
+                    elif DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=90):
+                        st.warning(f"⏳ `{opt_contract}` was already logged moments ago — duplicate skipped.")
+                    else:
+                        _save_and_notify_trade("PAPER", "PAPER_OPEN", est_opt_ltp, "Logged manually as Paper trade")
+        else:
+            if st.button("📝 Log Current Setup as Paper Trade", width="stretch"):
+                if risk_plan.trading_halted:
+                    st.error(f"🛑 Trade blocked: {risk_plan.halt_reason}")
+                elif DB.has_recent_open_paper_trade(index_key, opt_contract, max_age_seconds=90):
+                    st.warning(f"⏳ `{opt_contract}` was already logged moments ago — duplicate entry skipped.")
+                else:
+                    _save_and_notify_trade("PAPER", "PAPER_OPEN", est_opt_ltp, "Logged manually from dashboard")
 
     with c_right:
         st.subheader("🧱 Active ICT / SMC Zones & Key S/R")
@@ -1034,7 +1288,7 @@ with tab4:
     if j_bundle["oc_res"].expiry:
         chain_map[(index_key, j_bundle["oc_res"].expiry)] = j_bundle["oc_res"].chain
     if not journal_df.empty:
-        open_mask = journal_df["status"].isin(["SIGNAL", "PAPER_OPEN"])
+        open_mask = journal_df["status"].isin(["SIGNAL", "PAPER_OPEN", "LIVE_OPEN"])
         open_pairs = {
             (str(r.get("index_key", "")), str(r.get("expiry") or "") or None)
             for _, r in journal_df[open_mask].iterrows()
@@ -1068,6 +1322,19 @@ with tab4:
             else None
         )
         resolve_open_signals(DB, spot_map, chain_map)
+        j_broker_exit_cb = (
+            (
+                lambda r, q: _execute_dhan_exit(
+                    dhan_adapter_active,
+                    r,
+                    q,
+                    order_type=dhan_order_type,
+                    product_type=dhan_product_type,
+                )
+            )
+            if live_trading_armed and dhan_adapter_active is not None
+            else None
+        )
         j_events = manage_open_trades(
             db=DB,
             spot_map=spot_map,
@@ -1075,6 +1342,7 @@ with tab4:
             send_fn=j_tg_sender,
             auto_close_enabled=auto_manage_sl_tgt,
             is_demo=(data_mode == "Demo / Offline"),
+            broker_exit_fn=j_broker_exit_cb,
         )
         if j_events:
             journal_df = DB.get_journal(limit=100)
@@ -1082,7 +1350,7 @@ with tab4:
         journal_df = enrich_journal_with_live_prices(journal_df, spot_map, chain_map)
 
     open_pnl_sum = (
-        float(journal_df[journal_df["status"].isin(["SIGNAL", "PAPER_OPEN"])]["live_net_pnl"].sum())
+        float(journal_df[journal_df["status"].isin(["SIGNAL", "PAPER_OPEN", "LIVE_OPEN"])]["live_net_pnl"].sum())
         if (not journal_df.empty and "live_net_pnl" in journal_df.columns)
         else 0.0
     )
@@ -1098,7 +1366,7 @@ with tab4:
     if not journal_df.empty:
         display_cols = [
             c for c in [
-                "id", "created_at", "index_key", "expiry", "timeframe", "action", "bias", "score",
+                "id", "created_at", "execution_mode", "broker_order_id", "index_key", "expiry", "timeframe", "action", "bias", "score",
                 "spot_entry", "live_spot", "entry_zone", "stop_loss", "target", "target_2", "risk_reward",
                 "option_contract", "lots", "lot_size", "qty", "option_entry_price", "live_opt_ltp",
                 "prem_chg_pts", "prem_chg_pct", "option_exit_price",
@@ -1116,7 +1384,7 @@ with tab4:
         row_lot = int(row_match.get("lot_size") or 0) if pd.notna(row_match.get("lot_size")) else 0
         eff_row_lot = row_lot if row_lot > 0 else get_effective_lot_size(str(row_match["index_key"]), str(row_match.get("expiry") or "") or None)
         with u2:
-            new_status = st.selectbox("Outcome", options=["PAPER_OPEN", "TARGET_HIT", "SL_HIT", "CLOSED"])
+            new_status = st.selectbox("Outcome", options=["PAPER_OPEN", "LIVE_OPEN", "TARGET_HIT", "SL_HIT", "CLOSED"])
         with u3:
             exit_opt_px = st.number_input("Exit Price (₹)", min_value=0.0, value=live_ltp_default, step=5.0)
         with u4:
@@ -1151,9 +1419,18 @@ with tab4:
             if st.button("⚡ Close @ Live LTP", width="stretch"):
                 qty = int(row_match["lots"] or 1) * eff_row_lot
                 entry_px = float(row_match["option_entry_price"] or 0.0)
-                chg = estimate_fno_charges(entry_px, live_ltp_default, qty) if live_ltp_default > 0 and entry_px > 0 else 0.0
-                calc_pnl = ((live_ltp_default - entry_px) * qty - chg) if live_ltp_default > 0 and entry_px > 0 else 0.0
-                DB.update_trade_outcome(edit_id, "CLOSED", calc_pnl, live_ltp_default, edit_note or "Closed at live LTP")
+                final_exit_px = live_ltp_default
+                close_note = edit_note or "Closed at live LTP"
+                if str(row_match.get("status")) == "LIVE_OPEN" and live_trading_armed and dhan_adapter_active is not None:
+                    ok_dx, info_dx, fill_dx = _execute_dhan_exit(
+                        dhan_adapter_active, row_match, qty, order_type=dhan_order_type, product_type=dhan_product_type
+                    )
+                    if ok_dx and fill_dx > 0:
+                        final_exit_px = fill_dx
+                    close_note = f"{close_note} | Dhan Exit: {info_dx}"
+                chg = estimate_fno_charges(entry_px, final_exit_px, qty) if final_exit_px > 0 and entry_px > 0 else 0.0
+                calc_pnl = ((final_exit_px - entry_px) * qty - chg) if final_exit_px > 0 and entry_px > 0 else 0.0
+                DB.update_trade_outcome(edit_id, "CLOSED", calc_pnl, final_exit_px, close_note)
                 if enable_telegram:
                     exit_spot_val = float(row_match.get("live_spot") or spot_map.get(str(row_match["index_key"]), 0.0) or 0.0)
                     notify_trade_manual_exit(
@@ -1161,15 +1438,15 @@ with tab4:
                         trade_row=row_match,
                         outcome_status="CLOSED",
                         exit_spot=exit_spot_val,
-                        exit_opt_px=live_ltp_default,
-                        reason=edit_note or "Closed manually at live LTP",
+                        exit_opt_px=final_exit_px,
+                        reason=close_note,
                         send_fn=lambda txt: send_telegram_message(
                             st.session_state.get("tg_token_input", ""),
                             st.session_state.get("tg_chat_input", ""),
                             txt,
                         ),
                     )
-                st.success(f"Closed trade #{edit_id} @ ₹{live_ltp_default:.2f} (Net P&L ₹{calc_pnl:+,.0f}).")
+                st.success(f"Closed trade #{edit_id} @ ₹{final_exit_px:.2f} (Net P&L ₹{calc_pnl:+,.0f}).")
                 st.rerun()
     else:
         st.info("No signals or paper trades logged yet. Triggered setups and manual logs are saved automatically.")

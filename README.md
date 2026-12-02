@@ -53,7 +53,11 @@ A production-ready Python + Streamlit analytical command center built for Indian
   - `19:30 IST` (`0 14 * * 1-5` UTC) — US Market Open Global Futures Update
 - **Real-Time Alerts** ([alerts.py](./alerts.py)): In-app live banners, macOS notifications/chime (local), and Telegram Bot notifications.
 
-### 6. Independent Tab Refreshes, Google OAuth & Admin Insights
+### 6. Paper Trading Default + UI Live Trading Trigger (DhanHQ Account)
+- **Safe Default (`Paper Trading Only`)**: All setups and manual trade logs default strictly to `PAPER_OPEN` simulations unless an authorized Admin explicitly enables **Live Trading (DhanHQ Account)** in the sidebar AND checks the real-money confirmation box.
+- **DhanHQ v2 Integration** ([data/broker_adapter.py](./data/broker_adapter.py)): Verifies 24h access tokens (`/v2/profile` & `/v2/fundlimit`), provides a quick in-sidebar 24h session token renewal box, resolves option `securityId` via NSE/BSE instrument master (`NSE_FNO` / `BSE_FNO`), places `BUY` orders, and automatically places closing `SELL` orders when `LIVE_OPEN` trades hit Trailing/Hard SL, Target, or `15:20 IST` EOD.
+
+### 7. Independent Tab Refreshes, Google OAuth & Admin Insights
 - **Isolated Tab 1 Auto-Refresh**: Auto-refresh (`15s` / `30s` / `60s` / `3m` / `Off`) and `🔄 Refresh Chart & Plan Only` update only Tab 1 (`🕯️ Chart & Setup Confluence`); Tabs 2–8 refresh only on their own per-tab refresh buttons.
 - **Google OIDC Gate & Role-Based Admin Panel** ([auth.py](./auth.py)): When `[auth]` and `AUTH_REQUIRED="true"` are set in Streamlit Secrets, all users must sign in via Google OAuth (`st.login()`). All sessions and events (`LOGIN`, `INDEX_CHANGE`, `LOGOUT`, etc.) are logged to the backend, and the `👑 Admin Insights` tab is rendered exclusively for emails listed in `ADMIN_EMAILS`.
 
@@ -105,7 +109,7 @@ Trading/
 │   └── demo_data.py            # Deterministic offline/weekend fallback dataset
 ├── ui/
 │   └── charts.py               # Plotly chart builders (OHLCV + SMC/OI overlays + CVD)
-├── tests/                      # Unit & integration test suite (30 tests)
+├── tests/                      # Unit & integration test suite (33 tests)
 ├── .github/workflows/
 │   └── premarket_brief.yml     # Mon–Fri automated Telegram briefs (07:45, 15:45, 19:30 IST)
 ├── .streamlit/

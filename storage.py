@@ -154,6 +154,10 @@ class TradingStorage:
                         status TEXT NOT NULL DEFAULT 'SIGNAL',
                         pnl_inr {real_col} DEFAULT 0,
                         notes TEXT DEFAULT '',
+                        execution_mode TEXT DEFAULT 'PAPER',
+                        broker_order_id TEXT DEFAULT '',
+                        security_id TEXT DEFAULT '',
+                        exchange_segment TEXT DEFAULT '',
                         t1_hit INTEGER DEFAULT 0,
                         last_update_at TEXT DEFAULT '',
                         last_notified_spot {real_col} DEFAULT 0,
@@ -228,6 +232,10 @@ class TradingStorage:
                     ("risk_reward", f"{real_col}"),
                     ("lot_size", "INTEGER DEFAULT 0"),
                     ("expiry", "TEXT DEFAULT ''"),
+                    ("execution_mode", "TEXT DEFAULT 'PAPER'"),
+                    ("broker_order_id", "TEXT DEFAULT ''"),
+                    ("security_id", "TEXT DEFAULT ''"),
+                    ("exchange_segment", "TEXT DEFAULT ''"),
                     ("t1_hit", "INTEGER DEFAULT 0"),
                     ("last_update_at", "TEXT DEFAULT ''"),
                     ("last_notified_spot", f"{real_col} DEFAULT 0"),
@@ -267,8 +275,12 @@ class TradingStorage:
         risk_reward: Optional[float] = None,
         expiry: str = "",
         lot_size: Optional[int] = None,
+        execution_mode: str = "PAPER",
+        broker_order_id: str = "",
+        security_id: str = "",
+        exchange_segment: str = "",
     ) -> bool:
-        """Insert a signal or paper trade once per unique bar_key. Returns True if inserted."""
+        """Insert a signal or paper/live trade once per unique bar_key. Returns True if inserted."""
         now = _now_ist()
         direction = "BULLISH" if score >= 0 else "BEARISH"
         act = action or ("BUY CE" if score >= 0 else "BUY PE")
@@ -296,6 +308,10 @@ class TradingStorage:
             round(float(option_entry_price), 2),
             status,
             notes,
+            str(execution_mode or "PAPER"),
+            str(broker_order_id or ""),
+            str(security_id or ""),
+            str(exchange_segment or ""),
         )
         if self.is_postgres:
             sql = """
@@ -303,8 +319,9 @@ class TradingStorage:
                     created_at, trade_date, bar_key, index_key, timeframe,
                     direction, bias, score, action, spot_entry, entry_zone,
                     stop_loss, target, target_2, risk_reward, lots, lot_size, expiry,
-                    option_contract, option_entry_price, status, notes
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    option_contract, option_entry_price, status, notes,
+                    execution_mode, broker_order_id, security_id, exchange_segment
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (bar_key) DO NOTHING
             """
         else:
@@ -313,8 +330,9 @@ class TradingStorage:
                     created_at, trade_date, bar_key, index_key, timeframe,
                     direction, bias, score, action, spot_entry, entry_zone,
                     stop_loss, target, target_2, risk_reward, lots, lot_size, expiry,
-                    option_contract, option_entry_price, status, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    option_contract, option_entry_price, status, notes,
+                    execution_mode, broker_order_id, security_id, exchange_segment
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
         with self._connect() as conn:
             cur = conn.cursor() if self.is_postgres else conn.execute(sql, params)
@@ -374,8 +392,8 @@ class TradingStorage:
             return dict(row) if row else None
 
     def get_open_paper_trades(self) -> pd.DataFrame:
-        """Return all active PAPER_OPEN trades ordered oldest-first."""
-        sql = "SELECT * FROM trade_journal WHERE status = 'PAPER_OPEN' ORDER BY id ASC"
+        """Return all active PAPER_OPEN / LIVE_OPEN trades ordered oldest-first."""
+        sql = "SELECT * FROM trade_journal WHERE status IN ('PAPER_OPEN', 'LIVE_OPEN') ORDER BY id ASC"
         with self._connect() as conn:
             if self.is_postgres:
                 with conn.cursor() as cur:
@@ -405,7 +423,7 @@ class TradingStorage:
         """Enforce max 1 active setup/trade per index: returns 'ACTIVE_TRADE' or 'ACTIVE_SIGNAL' if locked."""
         now = now_dt or _now_ist()
         sql_open = self._ph(
-            "SELECT id FROM trade_journal WHERE status = 'PAPER_OPEN' AND index_key = ? LIMIT 1"
+            "SELECT id FROM trade_journal WHERE status IN ('PAPER_OPEN', 'LIVE_OPEN') AND index_key = ? LIMIT 1"
         )
         sql_sig = self._ph(
             """
@@ -451,7 +469,7 @@ class TradingStorage:
         sql = self._ph(
             """
             SELECT created_at FROM trade_journal
-            WHERE status = 'PAPER_OPEN' AND index_key = ? AND option_contract = ?
+            WHERE status IN ('PAPER_OPEN', 'LIVE_OPEN') AND index_key = ? AND option_contract = ?
             ORDER BY id DESC LIMIT 1
             """
         )
@@ -825,7 +843,7 @@ class TradingStorage:
         pnl_by_status = pd.DataFrame()
         if not trades_df.empty:
             trades_df["pnl_inr"] = pd.to_numeric(trades_df["pnl_inr"], errors="coerce").fillna(0.0)
-            pnl_summary["open_paper_trades"] = int((trades_df["status"] == "PAPER_OPEN").sum())
+            pnl_summary["open_paper_trades"] = int(trades_df["status"].isin(["PAPER_OPEN", "LIVE_OPEN"]).sum())
             pnl_summary["active_signals"] = int((trades_df["status"] == "SIGNAL").sum())
             pnl_by_status = (
                 trades_df.groupby("status", as_index=False)
@@ -998,7 +1016,7 @@ def enrich_journal_with_live_prices(
 
         chain = chain_map.get((idx_k, expiry)) if (expiry and (idx_k, expiry) in chain_map) else chain_map.get(idx_k)
         live_ltp = _lookup_live_option_ltp(str(row.get("option_contract", "")), chain)
-        if status in ("SIGNAL", "PAPER_OPEN"):
+        if status in ("SIGNAL", "PAPER_OPEN", "LIVE_OPEN"):
             mark_px = live_ltp if live_ltp is not None else entry_px
             chg_pts = round(live_ltp - entry_px, 2) if (entry_px > 0 and live_ltp is not None) else 0.0
             chg_pct = round(chg_pts / entry_px * 100.0, 2) if (entry_px > 0 and live_ltp is not None) else 0.0

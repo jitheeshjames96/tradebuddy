@@ -169,14 +169,19 @@ def format_trade_executed_telegram(
     score: int,
     bias: str,
     timestamp_ist: Optional[str] = None,
+    mode_label: str = "PAPER",
+    broker_order_id: str = "",
 ) -> str:
-    """Format instant Telegram notification when a paper/setup trade is executed."""
+    """Format instant Telegram notification when a paper or live Dhan trade is executed."""
     ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M:%S IST")
     rr_txt = f"1:{risk_reward:.2f}" if risk_reward else "N/A"
     emoji = "🟢" if "CE" in contract or score > 0 else "🔴"
+    mode_tag = "🔴 LIVE DHAN" if "LIVE" in mode_label.upper() else "📝 PAPER"
+    ord_line = f"Broker Order ID: <code>{broker_order_id}</code>\n" if broker_order_id else ""
     return (
-        f"🚀 <b>TRADE EXECUTED (#{trade_id})</b>\n"
+        f"🚀 <b>[{mode_tag}] TRADE EXECUTED (#{trade_id})</b>\n"
         f"{emoji} <b>{action or 'ENTER'}: {contract}</b> ({index_key} {timeframe})\n"
+        f"{ord_line}"
         f"Score: <b>{score:+d}/100</b> ({bias})\n"
         f"Spot Entry: <code>{spot_entry:.2f}</code> | Option Entry: <code>₹{opt_entry:.2f}</code>\n"
         f"Size: <b>{lots} lot(s)</b> ({qty} qty) | Max Risk: <code>₹{max_risk_inr:,.0f}</code>\n"
@@ -205,8 +210,9 @@ def format_trade_5min_update_telegram(
     charges: Optional[float] = None,
     lots: int = 1,
     qty: int = 0,
+    mode_label: str = "PAPER",
 ) -> str:
-    """Format concise 5-minute progress update with full P&L breakdown for an active PAPER_OPEN trade."""
+    """Format concise 5-minute progress update with full P&L breakdown for an active trade."""
     ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M IST")
     pnl_emoji = "🟢" if unrealized_pnl >= 0 else "🔴"
     ret_pct = ((live_opt_ltp - opt_entry) / opt_entry * 100.0) if opt_entry > 0 else 0.0
@@ -214,7 +220,8 @@ def format_trade_5min_update_telegram(
     next_tgt = target_2 if (t1_hit and target_2 is not None) else target_1
     tgt_label = "T2" if (t1_hit and target_2 is not None) else "T1"
     tgt_dist = f"{abs(next_tgt - live_spot):.1f} pts" if next_tgt is not None else "N/A"
-    t1_tag = " | 🛡️ T1 Secured (BE SL)" if t1_hit else ""
+    t1_tag = " | 🛡️ T1 Secured" if t1_hit else ""
+    mode_tag = "LIVE" if "LIVE" in mode_label.upper() else "PAPER"
     qty_txt = f" ({lots}L / {qty} qty)" if qty > 0 else f" ({lots}L)"
     pnl_detail = (
         f" (Gross: ₹{gross_pnl:+,.0f} | Charges: ₹{charges:.0f})"
@@ -222,7 +229,7 @@ def format_trade_5min_update_telegram(
         else ""
     )
     return (
-        f"⏱️ <b>5m UPDATE #{trade_id} — {contract}{qty_txt}</b>{t1_tag}\n"
+        f"⏱️ <b>[{mode_tag}] 5m UPDATE #{trade_id} — {contract}{qty_txt}</b>{t1_tag}\n"
         f"Spot: <code>{live_spot:.2f}</code> (Entry {spot_entry:.2f}) | "
         f"Option LTP: <code>₹{live_opt_ltp:.2f}</code> (Entry ₹{opt_entry:.2f}, {ret_pct:+.1f}%)\n"
         f"{pnl_emoji} <b>Open P&amp;L: ₹{unrealized_pnl:+,.0f}</b>{pnl_detail}\n"
@@ -271,15 +278,17 @@ def format_trade_closed_telegram(
     charges: float,
     net_pnl: float,
     timestamp_ist: Optional[str] = None,
+    mode_label: str = "PAPER",
 ) -> str:
     """Format final trade exit notification (SL Hit, Target Hit, EOD, or Manual Close)."""
     ts = timestamp_ist or datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%H:%M:%S IST")
+    mode_tag = "[LIVE DHAN] " if "LIVE" in mode_label.upper() else ""
     if outcome_status == "TARGET_HIT" or net_pnl > 0:
-        header = f"🎯 <b>{outcome_status} — TRADE CLOSED (#{trade_id})</b>"
+        header = f"🎯 <b>{mode_tag}{outcome_status} — TRADE CLOSED (#{trade_id})</b>"
     elif outcome_status == "SL_HIT":
-        header = f"🛑 <b>SL HIT — TRADE CLOSED (#{trade_id})</b>"
+        header = f"🛑 <b>{mode_tag}SL HIT — TRADE CLOSED (#{trade_id})</b>"
     else:
-        header = f"⚡ <b>TRADE CLOSED (#{trade_id} • {outcome_status})</b>"
+        header = f"⚡ <b>{mode_tag}TRADE CLOSED (#{trade_id} • {outcome_status})</b>"
     ret_pct = ((opt_exit - opt_entry) / opt_entry * 100.0) if opt_entry > 0 else 0.0
     return (
         f"{header}\n"

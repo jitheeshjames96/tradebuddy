@@ -1,8 +1,9 @@
 """Production-ready broker adapters (DhanHQ v2 & Zerodha Kite v3) + provider factory."""
 
+import io
 import os
 from datetime import datetime, timedelta
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -40,14 +41,16 @@ class DhanBrokerAdapter(MarketDataProvider, OptionChainProvider):
     """
 
     BASE_URL = "https://api.dhan.co/v2"
+    SCRIP_MASTER_DETAILED_URL = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
     # Standard Dhan Index Security IDs & Segments
     INDEX_MAP: Dict[str, Dict[str, str]] = {
-        "NIFTY": {"securityId": "13", "exchangeSegment": "IDX_I"},
-        "BANKNIFTY": {"securityId": "25", "exchangeSegment": "IDX_I"},
-        "FINNIFTY": {"securityId": "27", "exchangeSegment": "IDX_I"},
-        "MIDCPNIFTY": {"securityId": "442", "exchangeSegment": "IDX_I"},
-        "SENSEX": {"securityId": "51", "exchangeSegment": "IDX_I"},
+        "NIFTY": {"securityId": "13", "exchangeSegment": "IDX_I", "fnoSegment": "NSE_FNO"},
+        "BANKNIFTY": {"securityId": "25", "exchangeSegment": "IDX_I", "fnoSegment": "NSE_FNO"},
+        "FINNIFTY": {"securityId": "27", "exchangeSegment": "IDX_I", "fnoSegment": "NSE_FNO"},
+        "MIDCPNIFTY": {"securityId": "442", "exchangeSegment": "IDX_I", "fnoSegment": "NSE_FNO"},
+        "SENSEX": {"securityId": "51", "exchangeSegment": "IDX_I", "fnoSegment": "BSE_FNO"},
     }
+    _INSTRUMENT_CACHE: Dict[str, Tuple[str, pd.DataFrame]] = {}
 
     def __init__(self, client_id: str, access_token: str, timeout: int = 10) -> None:
         if not client_id or not access_token:
@@ -62,6 +65,191 @@ class DhanBrokerAdapter(MarketDataProvider, OptionChainProvider):
             "access-token": self.access_token,
             "client-id": self.client_id,
         }
+
+    def verify_connection(self) -> Dict[str, Any]:
+        """Validate 24h Dhan access token via /v2/profile and /v2/fundlimit."""
+        try:
+            prof_resp = requests.get(
+                f"{self.BASE_URL}/profile",
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
+            if prof_resp.status_code != 200:
+                return {
+                    "ok": False,
+                    "error": f"Token check failed ({prof_resp.status_code}): {prof_resp.text[:160]}",
+                }
+            prof = prof_resp.json() or {}
+            fund_resp = requests.get(
+                f"{self.BASE_URL}/fundlimit",
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
+            funds = fund_resp.json() if fund_resp.status_code == 200 else {}
+            avail = float(funds.get("availabelBalance") or funds.get("availableBalance") or 0.0)
+            utilized = float(funds.get("utilizedAmount") or 0.0)
+            return {
+                "ok": True,
+                "client_id": str(prof.get("dhanClientId") or self.client_id),
+                "token_validity": str(prof.get("tokenValidity") or prof.get("status") or "ACTIVE"),
+                "data_plan": str(prof.get("dataPlan") or ""),
+                "active_segment": str(prof.get("activeSegment") or ""),
+                "available_balance": round(avail, 2),
+                "utilized_amount": round(utilized, 2),
+                "error": "",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Dhan connection error: {exc}"}
+
+    def _load_fno_instruments(self, fno_segment: str) -> pd.DataFrame:
+        """Download and daily-cache Dhan F&O instrument master for NSE_FNO / BSE_FNO."""
+        today_str = datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%Y-%m-%d")
+        cached = self._INSTRUMENT_CACHE.get(fno_segment)
+        if cached and cached[0] == today_str and not cached[1].empty:
+            return cached[1]
+
+        resp = requests.get(
+            f"{self.BASE_URL}/instrument/{fno_segment}",
+            headers=self._headers(),
+            timeout=20,
+        )
+        resp.raise_for_status()
+        df = pd.read_csv(io.StringIO(resp.text), low_memory=False)
+        self._INSTRUMENT_CACHE[fno_segment] = (today_str, df)
+        return df
+
+    @staticmethod
+    def _normalize_expiry_iso(expiry: str) -> str:
+        exp = str(expiry or "").strip()
+        for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(exp, fmt).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+        return exp
+
+    def resolve_option_security_id(
+        self,
+        index_key: str,
+        expiry: str,
+        strike: float,
+        opt_type: str,
+    ) -> Tuple[Optional[str], str, str]:
+        """Resolve exact Dhan numerical securityId, exchangeSegment & trading symbol."""
+        meta = self.INDEX_MAP.get(index_key)
+        if not meta:
+            return None, "", ""
+        fno_seg = meta["fnoSegment"]
+        df = self._load_fno_instruments(fno_seg)
+        if df.empty:
+            return None, fno_seg, ""
+
+        cols = {c.upper(): c for c in df.columns}
+        sym_col = cols.get("UNDERLYING_SYMBOL") or cols.get("SYMBOL_NAME") or cols.get("SEM_TRADING_SYMBOL")
+        exp_col = cols.get("EXPIRY_DATE") or cols.get("SM_EXPIRY_DATE") or cols.get("SEM_EXPIRY_DATE")
+        strike_col = cols.get("STRIKE_PRICE") or cols.get("SEM_STRIKE_PRICE")
+        opt_col = cols.get("OPTION_TYPE") or cols.get("SEM_OPTION_TYPE")
+        sec_col = cols.get("SECURITY_ID") or cols.get("SEM_SMST_SECURITY_ID")
+        trd_col = cols.get("EXCHANGE_TRADE_SYMBOL") or cols.get("SEM_TRADING_SYMBOL") or cols.get("DISPLAY_NAME")
+        inst_col = cols.get("INSTRUMENT_TYPE") or cols.get("SEM_EXCH_INSTRUMENT_TYPE")
+
+        if not all([sym_col, exp_col, strike_col, opt_col, sec_col]):
+            return None, fno_seg, ""
+
+        sub = df.copy()
+        if inst_col:
+            sub = sub[sub[inst_col].astype(str).str.upper().str.contains("OPT", na=False)]
+        sub = sub[sub[sym_col].astype(str).str.upper() == index_key.upper()]
+        sub = sub[sub[opt_col].astype(str).str.upper() == opt_type.upper()]
+
+        sub["_strike_num"] = pd.to_numeric(sub[strike_col], errors="coerce")
+        sub = sub[(sub["_strike_num"] - float(strike)).abs() < 0.01]
+        if sub.empty:
+            return None, fno_seg, ""
+
+        target_iso = self._normalize_expiry_iso(expiry)
+        sub["_exp_iso"] = sub[exp_col].astype(str).apply(self._normalize_expiry_iso)
+        exp_matched = sub[sub["_exp_iso"] == target_iso]
+        if exp_matched.empty and target_iso:
+            # Fallback to nearest upcoming expiry if NSE string format differs slightly
+            upcoming = sub[sub["_exp_iso"] >= datetime.now(ZoneInfo(IST_TIMEZONE)).strftime("%Y-%m-%d")].sort_values("_exp_iso")
+            exp_matched = upcoming.head(1) if not upcoming.empty else sub.head(1)
+        if exp_matched.empty:
+            return None, fno_seg, ""
+
+        picked = exp_matched.iloc[0]
+        sec_id = str(int(float(picked[sec_col]))) if str(picked[sec_col]).replace(".", "", 1).isdigit() else str(picked[sec_col])
+        trd_sym = str(picked[trd_col]) if trd_col else f"{index_key} {int(strike)} {opt_type}"
+        return sec_id, fno_seg, trd_sym
+
+    def place_option_order(
+        self,
+        security_id: str,
+        exchange_segment: str,
+        transaction_type: str,
+        quantity: int,
+        order_type: str = "MARKET",
+        product_type: str = "INTRADAY",
+        price: float = 0.0,
+        correlation_id: str = "",
+    ) -> Dict[str, Any]:
+        """Place an F&O BUY/SELL order on DhanHQ v2 /v2/orders."""
+        payload = {
+            "dhanClientId": self.client_id,
+            "correlationId": (correlation_id or f"tb-{int(datetime.now().timestamp())}")[:30],
+            "transactionType": transaction_type.upper(),
+            "exchangeSegment": exchange_segment,
+            "productType": product_type.upper(),
+            "orderType": order_type.upper(),
+            "validity": "DAY",
+            "securityId": str(security_id),
+            "quantity": int(quantity),
+            "disclosedQuantity": 0,
+            "price": round(float(price), 2) if order_type.upper() == "LIMIT" else 0,
+            "triggerPrice": 0,
+            "afterMarketOrder": False,
+        }
+        try:
+            resp = requests.post(
+                f"{self.BASE_URL}/orders",
+                json=payload,
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
+            data = resp.json() if resp.text.strip().startswith("{") else {"raw": resp.text}
+            if resp.status_code in (200, 201, 202) and data.get("orderId"):
+                return {
+                    "ok": True,
+                    "order_id": str(data.get("orderId", "")),
+                    "order_status": str(data.get("orderStatus", "TRANSIT")),
+                    "error": "",
+                    "raw": data,
+                }
+            err = data.get("errorMessage") or data.get("remarks") or data.get("message") or resp.text[:180]
+            return {"ok": False, "order_id": "", "order_status": "REJECTED", "error": str(err), "raw": data}
+        except Exception as exc:
+            return {"ok": False, "order_id": "", "order_status": "ERROR", "error": str(exc), "raw": {}}
+
+    def get_order_status(self, order_id: str) -> Dict[str, Any]:
+        """Fetch live execution details (orderStatus, tradedPrice) for a Dhan orderId."""
+        try:
+            resp = requests.get(
+                f"{self.BASE_URL}/orders/{order_id}",
+                headers=self._headers(),
+                timeout=self.timeout,
+            )
+            if resp.status_code != 200:
+                return {"ok": False, "error": f"Status {resp.status_code}: {resp.text[:120]}"}
+            data = resp.json() or {}
+            return {
+                "ok": True,
+                "order_status": str(data.get("orderStatus") or ""),
+                "traded_price": float(data.get("tradedPrice") or data.get("price") or 0.0),
+                "filled_qty": int(data.get("filledQty") or 0),
+                "raw": data,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def fetch_ohlcv(
         self,
@@ -167,11 +355,15 @@ class DhanBrokerAdapter(MarketDataProvider, OptionChainProvider):
                     "ce_vol": int(ce.get("volume", 0) or 0),
                     "ce_iv": float(ce.get("implied_volatility", 0.0) or 0.0),
                     "ce_ltp": float(ce.get("last_price", 0.0) or 0.0),
+                    "ce_chg": round(float((ce.get("last_price", 0.0) or 0.0) - (ce.get("previous_close_price", ce.get("last_price", 0.0)) or 0.0)), 2),
+                    "ce_pchg": 0.0,
                     "pe_oi": int(pe.get("oi", 0) or 0),
                     "pe_chg_oi": int((pe.get("oi", 0) or 0) - (pe.get("previous_oi", 0) or 0)),
                     "pe_vol": int(pe.get("volume", 0) or 0),
                     "pe_iv": float(pe.get("implied_volatility", 0.0) or 0.0),
                     "pe_ltp": float(pe.get("last_price", 0.0) or 0.0),
+                    "pe_chg": round(float((pe.get("last_price", 0.0) or 0.0) - (pe.get("previous_close_price", pe.get("last_price", 0.0)) or 0.0)), 2),
+                    "pe_pchg": 0.0,
                 }
             )
         chain = pd.DataFrame(rows).sort_values("strike").reset_index(drop=True)

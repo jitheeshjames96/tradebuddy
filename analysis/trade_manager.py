@@ -22,6 +22,7 @@ from storage import TradingStorage, _lookup_live_option_ltp
 
 
 TelegramSender = Callable[[str], Tuple[bool, str]]
+BrokerExitFn = Callable[[pd.Series, int], Tuple[bool, str, float]]
 
 
 @dataclass
@@ -126,6 +127,8 @@ def notify_trade_executed(
     now_dt: Optional[datetime] = None,
     expiry: str = "",
     lot_size: Optional[int] = None,
+    mode_label: str = "PAPER",
+    broker_order_id: str = "",
 ) -> bool:
     """Send immediate, deduplicated Telegram alert when a trade is executed/logged."""
     if send_fn is None:
@@ -152,6 +155,8 @@ def notify_trade_executed(
         max_risk_inr=max_risk_inr,
         score=score,
         bias=bias,
+        mode_label=mode_label,
+        broker_order_id=broker_order_id,
     )
     ok, _ = send_fn(msg)
     return ok
@@ -336,17 +341,65 @@ def resolve_open_signals(
     return resolved_count
 
 
+def _finalize_trade_exit(
+    db: TradingStorage,
+    row: pd.Series,
+    trade_id: int,
+    contract: str,
+    status: str,
+    event_type: str,
+    reason: str,
+    spot_entry: float,
+    cur_spot: float,
+    entry_px: float,
+    mark_px: float,
+    lots: int,
+    qty: int,
+    charges: float,
+    net_pnl: float,
+    mode_label: str,
+    now_naive: datetime,
+    send_fn: Optional[TelegramSender],
+    broker_exit_fn: Optional[BrokerExitFn],
+) -> ManagedTradeEvent:
+    """Close trade (placing broker SELL exit if LIVE_OPEN), update DB & notify Telegram once."""
+    is_live = str(row.get("status", "")) == "LIVE_OPEN" or "LIVE" in mode_label.upper()
+    final_mark = mark_px
+    final_reason = reason
+    if is_live and broker_exit_fn is not None:
+        ok_exit, info_exit, fill_px = broker_exit_fn(row, qty)
+        if ok_exit:
+            if fill_px > 0:
+                final_mark = fill_px
+            final_reason = f"{reason} | Dhan Exit: {info_exit}"
+        else:
+            final_reason = f"{reason} | Dhan Exit Warning: {info_exit}"
+
+    charges, net_pnl = _compute_net_pnl(entry_px, final_mark, qty)
+    db.update_trade_outcome(trade_id, status, net_pnl, final_mark, final_reason)
+    tg_sent = False
+    if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
+        tg_sent, _ = send_fn(
+            format_trade_closed_telegram(
+                trade_id, contract, status, final_reason, spot_entry, cur_spot,
+                entry_px, final_mark, lots, charges, net_pnl, mode_label=mode_label,
+            )
+        )
+    return ManagedTradeEvent(trade_id, contract, event_type, final_reason, tg_sent)
+
+
 def manage_open_trades(
     db: TradingStorage,
     spot_map: Dict[str, float],
-    chain_map: Dict[str, pd.DataFrame],
+    chain_map: Dict[Any, pd.DataFrame],
     send_fn: Optional[TelegramSender] = None,
     auto_close_enabled: bool = True,
     close_on_t1: bool = False,
     is_demo: bool = False,
     now_ist: Optional[datetime] = None,
+    broker_exit_fn: Optional[BrokerExitFn] = None,
 ) -> List[ManagedTradeEvent]:
-    """Check all PAPER_OPEN trades for SL, T1 breakeven trail, T2 exit, EOD square-off, and 5m updates."""
+    """Check all active PAPER_OPEN / LIVE_OPEN trades for SL, progressive trailing SL, T2, EOD, and 5m updates."""
     now = now_ist or datetime.now(ZoneInfo(IST_TIMEZONE))
     now_naive = now.replace(tzinfo=None) if now.tzinfo else now
     open_df = db.get_open_paper_trades()
@@ -361,6 +414,7 @@ def manage_open_trades(
         idx_k = str(row.get("index_key", ""))
         timeframe = str(row.get("timeframe", "5m"))
         contract = str(row.get("option_contract") or idx_k)
+        mode_label = str(row.get("execution_mode") or ("LIVE_DHAN" if str(row.get("status", "")) == "LIVE_OPEN" else "PAPER"))
         cur_spot = spot_map.get(idx_k)
         if cur_spot is None or cur_spot <= 0:
             continue
@@ -400,16 +454,12 @@ def manage_open_trades(
                 else:
                     status = "SL_HIT"
                     reason = f"Hard Spot SL ({stop_loss:.2f}) hit"
-                db.update_trade_outcome(trade_id, status, net_pnl, mark_px, reason)
-                tg_sent = False
-                if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
-                    tg_sent, _ = send_fn(
-                        format_trade_closed_telegram(
-                            trade_id, contract, status, reason, spot_entry, cur_spot,
-                            entry_px, mark_px, lots, charges, net_pnl,
-                        )
+                events.append(
+                    _finalize_trade_exit(
+                        db, row, trade_id, contract, status, status, reason, spot_entry, cur_spot,
+                        entry_px, mark_px, lots, qty, charges, net_pnl, mode_label, now_naive, send_fn, broker_exit_fn,
                     )
-                events.append(ManagedTradeEvent(trade_id, contract, status, reason, tg_sent))
+                )
                 continue
 
             t2_hit = target_2 is not None and (
@@ -417,16 +467,12 @@ def manage_open_trades(
             )
             if t2_hit:
                 reason = f"Target 2 ({target_2:.2f}) reached"
-                db.update_trade_outcome(trade_id, "TARGET_HIT", net_pnl, mark_px, reason)
-                tg_sent = False
-                if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
-                    tg_sent, _ = send_fn(
-                        format_trade_closed_telegram(
-                            trade_id, contract, "TARGET_HIT", reason, spot_entry, cur_spot,
-                            entry_px, mark_px, lots, charges, net_pnl,
-                        )
+                events.append(
+                    _finalize_trade_exit(
+                        db, row, trade_id, contract, "TARGET_HIT", "TARGET_HIT", reason, spot_entry, cur_spot,
+                        entry_px, mark_px, lots, qty, charges, net_pnl, mode_label, now_naive, send_fn, broker_exit_fn,
                     )
-                events.append(ManagedTradeEvent(trade_id, contract, "TARGET_HIT", reason, tg_sent))
+                )
                 continue
 
             t1_crossed = target_1 is not None and (
@@ -434,16 +480,12 @@ def manage_open_trades(
             )
             if t1_crossed and (close_on_t1 or target_2 is None):
                 reason = f"Target 1 ({target_1:.2f}) reached"
-                db.update_trade_outcome(trade_id, "TARGET_HIT", net_pnl, mark_px, reason)
-                tg_sent = False
-                if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
-                    tg_sent, _ = send_fn(
-                        format_trade_closed_telegram(
-                            trade_id, contract, "TARGET_HIT", reason, spot_entry, cur_spot,
-                            entry_px, mark_px, lots, charges, net_pnl,
-                        )
+                events.append(
+                    _finalize_trade_exit(
+                        db, row, trade_id, contract, "TARGET_HIT", "TARGET_HIT", reason, spot_entry, cur_spot,
+                        entry_px, mark_px, lots, qty, charges, net_pnl, mode_label, now_naive, send_fn, broker_exit_fn,
                     )
-                events.append(ManagedTradeEvent(trade_id, contract, "TARGET_HIT", reason, tg_sent))
+                )
                 continue
 
             trail_step = _evaluate_progressive_trailing_sl(
@@ -500,16 +542,12 @@ def manage_open_trades(
             )
             if eod_due:
                 reason = "Intraday EOD Square-Off (15:20 IST)"
-                db.update_trade_outcome(trade_id, "CLOSED", net_pnl, mark_px, reason)
-                tg_sent = False
-                if send_fn and db.claim_notification(f"EXIT|{trade_id}", "EXIT", 0, now_dt=now_naive):
-                    tg_sent, _ = send_fn(
-                        format_trade_closed_telegram(
-                            trade_id, contract, "CLOSED", reason, spot_entry, cur_spot,
-                            entry_px, mark_px, lots, charges, net_pnl,
-                        )
+                events.append(
+                    _finalize_trade_exit(
+                        db, row, trade_id, contract, "CLOSED", "EOD_CLOSE", reason, spot_entry, cur_spot,
+                        entry_px, mark_px, lots, qty, charges, net_pnl, mode_label, now_naive, send_fn, broker_exit_fn,
                     )
-                events.append(ManagedTradeEvent(trade_id, contract, "EOD_CLOSE", reason, tg_sent))
+                )
                 continue
 
         # 2. Periodic 5-Minute Live Update (Only while market open or demo, and deduplicated)
@@ -551,6 +589,7 @@ def manage_open_trades(
                     charges=charges,
                     lots=lots,
                     qty=qty,
+                    mode_label=mode_label,
                 )
             )
             if ok:

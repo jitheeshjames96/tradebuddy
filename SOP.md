@@ -66,7 +66,17 @@ Before logging a paper trade or placing a real order, confirm all **5 checkpoint
 4. Exit promptly via **⚡ Close @ Live LTP** when `Target 1` hits (book full or trail to `Target 2`) or when spot crosses `Hard Spot SL`.
 5. Review **Profit Factor (`> 1.3`)**, **Win Rate**, and journal notes before risking real capital. Also validate rules across historical bars in **Tab 3 (`🧪 Walk-Forward Backtester`)**.
 
-### Phase B — 1-Lot Live Mirroring on Groww
+### Phase B — Enabling Live DhanHQ Account Execution (Admin-Only UI Switch)
+1. **Default Safety**: TradeBuddy runs strictly in **Paper Trading Mode** until an authorized Admin explicitly toggles **🔴 Enable Live Trading (DhanHQ Account)** in the sidebar.
+2. **Daily 24h Dhan Token Renewal**:
+   - Standard DhanHQ JWT access tokens expire every **24 hours**. Update `DHAN_CLIENT_ID` and `DHAN_ACCESS_TOKEN` in **Streamlit Secrets**, or paste today's fresh token inside **Sidebar → 🔑 Renew 24h Dhan Token (Optional Session Override)** and click **Apply**.
+   - Verify status reads **`🟢 Dhan Live Connected`** with live **Available Margin (`₹`)** before arming orders.
+3. **Arming & Order Placement**:
+   - Select `Product` (`INTRADAY` / `MARGIN`) and `Order Type` (`MARKET` / `LIMIT`), then check **`☑️ Confirm REAL-MONEY orders on my Dhan account`**.
+   - Click **`🔴 Execute LIVE Dhan Order`** on Tab 1. TradeBuddy records the Dhan `orderId`, `securityId`, and `exchangeSegment` (`LIVE_OPEN`) and automatically sends closing `SELL` orders on SL / Target / `15:20 IST` EOD or **⚡ Close @ Live LTP**.
+   - *(Note: Dhan live order APIs require Static IP whitelisting in Dhan Web if executing from cloud servers; non-admin viewers stay locked to Paper Mode.)*
+
+### Phase C — 1-Lot Live Mirroring on Groww
 1. Start strictly with **1 lot** and keep TradeBuddy risk cap at `<= 1.0%` per trade.
 2. Open the exact contract recommended in TradeBuddy's TradePlan (for example, `NIFTY 25550 PE`) on Groww Web/App.
 3. Place the entry **only** while Tab 1 reads `BUY CE` or `BUY PE` inside the highlighted spot zone.
@@ -126,7 +136,7 @@ Never commit `.env`, `.streamlit/secrets.toml`, `.venv/`, or `trading_data.db`. 
    .venv/bin/pytest -v
    .venv/bin/python -c "from streamlit.testing.v1 import AppTest; at = AppTest.from_file('app.py', default_timeout=30); at.run(); print('Exceptions:', at.exception)"
    ```
-2. Verify all `30` tests pass and `AppTest` prints `AppTest Exceptions: ElementList() | Tabs: 8`.
+2. Verify all `33` tests pass and `AppTest` prints `AppTest Exceptions: ElementList() | Tabs: 8`.
 3. Push strictly from `/Users/jitheesh.pj/Desktop/Trading` to `https://github.com/jitheeshjames96/tradebuddy.git` (`main`):
    ```bash
    git -C ~/Desktop/Trading status

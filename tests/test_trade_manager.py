@@ -191,3 +191,57 @@ def test_open_trade_sl_auto_close(tmp_path: Path):
     assert row["status"] == "SL_HIT"
     assert row["pnl_inr"] < 0
     assert len(sent) == 1 and "SL HIT" in sent[0]
+
+
+def test_live_dhan_open_trade_triggers_broker_sell_on_target_exit(tmp_path: Path):
+    db = TradingStorage(db_path=tmp_path / "t4.db", database_url="")
+    sent = []
+    broker_exits = []
+
+    def fake_send(msg: str):
+        sent.append(msg)
+        return True, "ok"
+
+    def fake_broker_exit(row, qty: int):
+        broker_exits.append((str(row["security_id"]), int(qty)))
+        return True, "Order 991122", 188.0
+
+    db.record_signal(
+        bar_key="LIVE_DHAN|NIFTY|5m|1",
+        index_key="NIFTY",
+        timeframe="5m",
+        bias="STRONG BULLISH",
+        score=60,
+        spot_entry=25500.0,
+        entry_zone="25490-25510",
+        stop_loss=25460.0,
+        target=25560.0,
+        lots=1,
+        option_contract="NIFTY 25500 CE",
+        option_entry_price=120.0,
+        status="LIVE_OPEN",
+        action="BUY CE",
+        target_2=25620.0,
+        expiry="08-Dec-2026",
+        lot_size=65,
+        execution_mode="LIVE_DHAN",
+        broker_order_id="112233",
+        security_id="49081",
+        exchange_segment="NSE_FNO",
+    )
+    chain_t2 = pd.DataFrame([{"strike": 25500.0, "ce_ltp": 185.0, "pe_ltp": 55.0}])
+    evs = manage_open_trades(
+        db,
+        {"NIFTY": 25625.0},
+        {"NIFTY": chain_t2},
+        send_fn=fake_send,
+        broker_exit_fn=fake_broker_exit,
+        now_ist=datetime(2026, 12, 2, 12, 0, 0),
+    )
+    assert len(evs) == 1 and evs[0].event_type == "TARGET_HIT"
+    assert broker_exits == [("49081", 65)]
+    closed = db.get_trade_by_bar_key("LIVE_DHAN|NIFTY|5m|1")
+    assert closed["status"] == "TARGET_HIT"
+    assert closed["option_exit_price"] == 188.0
+    assert "LIVE DHAN" in sent[0]
+
